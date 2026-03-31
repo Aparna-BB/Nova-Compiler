@@ -79,13 +79,27 @@ struct GenerateDynamicWrapperPass
     implArgs.push_back(resultPtr); // First arg is always result struct pointer
     
     // Load remaining args from the array
+    auto implArgTypes = cifaceFunc.getArgumentTypes();
     for (size_t i = 1; i < numArgs; ++i) {
       Value idx = builder.create<LLVM::ConstantOp>(loc, i64Type, 
                                                    builder.getI64IntegerAttr(i - 1));
       Value elemPtr = builder.create<LLVM::GEPOp>(loc, ptrType, ptrType,
                                                   argsArray, ValueRange{idx});
-      Value descPtr = builder.create<LLVM::LoadOp>(loc, ptrType, elemPtr);
-      implArgs.push_back(descPtr);
+      
+      // Load the pointer from the args_array
+      Value argPtr = builder.create<LLVM::LoadOp>(loc, ptrType, elemPtr);
+      
+      // Check the type expected by the implementation function
+      Type expectedTy = implArgTypes[i];
+      
+      if (auto ptrTy = dyn_cast<LLVM::LLVMPointerType>(expectedTy)) {
+        // If it expects a pointer (e.g. MemRefDescriptor*), pass it directly
+        implArgs.push_back(argPtr);
+      } else {
+        // If it expects a scalar (e.g. i64, f32), load the value from the pointer
+        Value scalarVal = builder.create<LLVM::LoadOp>(loc, expectedTy, argPtr);
+        implArgs.push_back(scalarVal);
+      }
     }
     
     // Call the implementation function

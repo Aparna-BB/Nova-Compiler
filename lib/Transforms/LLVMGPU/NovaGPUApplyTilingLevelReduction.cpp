@@ -305,7 +305,18 @@ applyTileAndFuseToEachRoot(func::FuncOp funcOp, IRRewriter &rewriter,
           }
         }
       }
+      // If the op uses linalg::IndexOp in its body for data-dependent indexing
+      // (e.g. gather-style tensor.extract), PartialReductionOuterParallel would
+      // clone the body into a partial-reduction op where IndexOp(i) returns the
+      // within-tile index (always 0 for tile=1) instead of the global index.
+      // Skip thread tiling for such ops to avoid incorrect index substitution.
       if (hasReductionTile) {
+        bool hasIndexOp = false;
+        if (auto linalgOp = dyn_cast<linalg::LinalgOp>(tilingOp.getOperation()))
+          linalgOp.getBlock()->walk(
+              [&](linalg::IndexOp) { hasIndexOp = true; });
+        if (hasIndexOp)
+          continue; // leave this op untiled at Thread level
         tilingOptions.setReductionTilingStrategy(
             ReductionTilingStrategy::PartialReductionOuterParallel);
       }

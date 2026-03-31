@@ -53,8 +53,14 @@
 #include "mlir/Conversion/VectorToSCF/VectorToSCF.h"
 #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
+#include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVMPass.h"
+#include "mlir/Dialect/SCF/Transforms/Passes.h"
 #include "mlir/Target/LLVMIR/Dialect/GPU/GPUToLLVMIRTranslation.h"
 #include "Compiler/Transforms/FixGpuLaunch.h"
+
+#include "Compiler/Transforms/LLVMGPU/LoopSplit.h"
+#include "Compiler/Transforms/LLVMGPU/NovaScfLoopUnroll.h"
+#include "Compiler/Transforms/LLVMGPU/NovaScfLoopVectorize.h"
 
 using namespace mlir;
 
@@ -122,15 +128,25 @@ namespace mlir::nova
 
   /// Path B: Tensor Core (MMA Vectorization)
   void addNovaGPUTensorCoreVectorizationPasses(OpPassManager &pm) {
-    // 1. Pack subgroup-level tiles into hardware MMA shapes (e.g. 16x16x16)
-    // pm.addNestedPass<func::FuncOp>(createNovaGPUPackToIntrinsicsPass());
-    
-    // 2. Vectorize using generic vectorization
+    // 1. Pack subgroup-level tiles into hardware MMA shapes (e.g. 16×16×16).
+    //    Reads mma_kind from lowering_config to determine inner tile sizes.
+    //    This is a prerequisite for UnrollToIntrinsics: the unroll pass only
+    //    fires once the inner contraction loop has the exact native MMA shape.
+    pm.addNestedPass<func::FuncOp>(createNovaGPUPackToIntrinsicsPass());
+
+    // 2. Vectorize packed linalg ops to vector dialect (SIMD).
     pm.addNestedPass<func::FuncOp>(createNovaGPUGenericVectorizationPass());
-    
-    // 3. Distribute MMA vectors across threads (SIMD-to-SIMT)
-    // pm.addNestedPass<func::FuncOp>(createNovaGPUVectorDistributePass());
-    
+
+    // 3. Unroll vector.contract to the native MMA shape from lowering_config
+    //    (e.g. {16,16,16} for WMMA_F32, {16,8,16} for MMA_SYNC_F16).
+    //    Must run BEFORE VectorDistribute so each lane sees one MMA fragment.
+    pm.addNestedPass<func::FuncOp>(createNovaGPUUnrollToIntrinsicsPass());
+
+    // 4. Distribute warp-level vectors across threads (SIMD-to-SIMT).
+    //    Lowers vector.contract → outer-product chains, then flattens to 1-D
+    //    vectors suitable for thread-level LLVM/NVVM lowering.
+    pm.addNestedPass<func::FuncOp>(createNovaGPUVectorDistributePass());
+
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
   }
@@ -143,6 +159,12 @@ namespace mlir::nova
     StringRef arch = cudaArch.empty() ? "sm_86" : cudaArch;
 
     // ---- Nova dialect → Arith / Tosa / Linalg lowering ----
+    // Strip #nova.device encoding from all tensor types before conversion.
+    // The conversion passes (NovaToArith/Tosa/Linalg) use applyPartialConversion
+    // with no TypeConverter, so they cannot materialize device-encoded types to
+    // plain tensor types. RemDevAttrPass rewrites all result types in-place,
+    // making every tensor<..., #nova.device<"N">> into a plain tensor<...>.
+    pm.addNestedPass<mlir::func::FuncOp>(mlir::nova::createRemDevAttrPass());
     pm.addPass(mlir::createCanonicalizerPass());
     pm.addPass(mlir::nova::createNovaToArithLoweringPass());
     pm.addPass(mlir::nova::createNovaToTosaLoweringPass());
@@ -167,7 +189,13 @@ namespace mlir::nova
     // (non-deterministic pattern ordering causes intermittent stalls).
     // IREE performs the same fusion before its tile-and-fuse pipeline.
     // -------------------------------------------------------------------------
-    pm.addPass(createLinalgElementwiseOpFusionPass());
+    // pm.addPass(createLinalgElementwiseOpFusionPass());
+    // pm.addNestedPass<mlir::func::FuncOp>(createNovaFuseReductionIntoProducerPass());
+    pm.addNestedPass<mlir::func::FuncOp>(createNovaElementwiseOpFusionPass());
+    pm.addNestedPass<mlir::func::FuncOp>(createNovaCheckInsParallelFuse());
+    pm.addNestedPass<mlir::func::FuncOp>(createNovaLinalgHorizontalFusionPass());
+    // pm.addNestedPass<mlir::func::FuncOp>(createNovaLinalgVerticalFusionPass());
+
     pm.addPass(mlir::createCanonicalizerPass());
     pm.addPass(createCSEPass());
 
@@ -387,6 +415,34 @@ namespace mlir::nova
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
 
+
+    // start of my Pass
+    
+
+    pm.addNestedPass<func::FuncOp>(
+        mlir::nova::createSCFScalarizeAccumulatorPass());
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+
+    // Warp butterfly shuffle: replace double-atomic reduction patterns
+    // (which over-count by N×) with register-based shuffle + thread-0 write.
+    pm.addNestedPass<func::FuncOp>(
+        mlir::nova::createNovaWarpShuffleReductionPass());
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+
+    pm.addNestedPass<func::FuncOp>(mlir::nova::createNovaScfLoopSplitPass());
+    pm.addPass(createCanonicalizerPass());
+
+    pm.addNestedPass<func::FuncOp>(
+        mlir::nova::createNovaScfLoopVectorizePass(16));
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+
+    // pm.addNestedPass<func::FuncOp>(mlir::nova::createNovaScfLoopUnrollPass(4));
+    // pm.addPass(createCanonicalizerPass());
+    // pm.addPass(createCSEPass());
+
     // -------------------------------------------------------------------------
     // Step 11: Insert gpu.barrier at workgroup memory write→read transitions
     //
@@ -396,23 +452,12 @@ namespace mlir::nova
     pm.addNestedPass<func::FuncOp>(createNovaGPUInsertWorkgroupBarriersPass());
 
     // -------------------------------------------------------------------------
-    // Step 12: Host↔Device Memory Conversion and Vector Lowering
-    //
-    // Run vector lowerings and finalize-memref-to-llvm on the host side
-    // so they can handle the logic inside @gpu.launch regions before
-    // they are outlined into @gpu.module kernels. This avoids
-    // PassManager restriction errors on @gpu.func.
+    // Step 12: Host-side vector / memref cleanup before kernel outlining.
     // -------------------------------------------------------------------------
-    mlir::VectorTransferToSCFOptions xferOpts;
-    xferOpts.setTargetRank(0); // Scalarize all transfers for GPU
-    xferOpts.enableLowerTensors();
-    
-    pm.addNestedPass<func::FuncOp>(mlir::createConvertVectorToSCFPass(xferOpts));
     pm.addNestedPass<func::FuncOp>(mlir::vector::createLowerVectorMultiReductionPass());
     
     pm.addPass(nova::createConvertMemRefToGpuPass());
     pm.addPass(createCanonicalizerPass());
-    pm.addPass(createCSEPass());
 
     // -------------------------------------------------------------------------
     // Step 12.5: Outline gpu.launch bodies into gpu.module kernels
@@ -431,7 +476,39 @@ namespace mlir::nova
     }
 
     // -------------------------------------------------------------------------
-    // Step 13: Full CUDA/NVVM LLVM lowering
+    // Step 12.8: Aggressive Host-side lowering BEFORE GpuAsyncRegionPass
+    //
+    // We MUST lower all scf, arith, and index operations on the host that
+    // might be using gpu.alloc results. GpuAsyncRegionPass will crash if
+    // it encounters unrecognized ops using gpu pointers.
+    // -------------------------------------------------------------------------
+    {
+      auto &funcPm = pm.nest<func::FuncOp>();
+      funcPm.addPass(mlir::vector::createLowerVectorMultiReductionPass());
+      VectorTransferToSCFOptions opts;
+      opts.setTargetRank(0); // scalarize all host transfers
+      funcPm.addPass(mlir::createConvertVectorToSCFPass(opts));
+      
+      // Expand complex memref metadata (e.g. reshape) into basic pointers/strides
+      funcPm.addPass(memref::createExpandStridedMetadataPass());
+      
+      funcPm.addPass(createSCFToControlFlowPass());
+      funcPm.addPass(createCanonicalizerPass());
+      funcPm.addPass(createCSEPass());
+    }
+
+    // -------------------------------------------------------------------------
+    // Step 12.9: Convert GPU regions to async
+    //
+    // [STABILITY FIX] Temporarily disabled because it's unstable with
+    // aggressive host-side vectorization and causes gpu.alloc use-after-destruction.
+    // -------------------------------------------------------------------------
+    // pm.addNestedPass<func::FuncOp>(createGpuAsyncRegionPass());
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
+
+    // -------------------------------------------------------------------------
+    // Step 13: Full CUDA/NVVM LLVM lowering for kernels
     // -------------------------------------------------------------------------
     GpuNVVMAttachTargetOptions nvvmTargetOptions;
     nvvmTargetOptions.triple = "nvptx64-nvidia-cuda";
@@ -442,29 +519,50 @@ namespace mlir::nova
     nvvmTargetOptions.ftzFlag = true;
     pm.addPass(createGpuNVVMAttachTarget(nvvmTargetOptions));
 
-    pm.addNestedPass<func::FuncOp>(createGpuAsyncRegionPass());
-
     {
       auto &gpuPm = pm.nest<gpu::GPUModuleOp>();
       gpuPm.addPass(memref::createExpandStridedMetadataPass());
-      
-      gpuPm.addNestedPass<gpu::GPUFuncOp>(createLowerAffinePass());
       gpuPm.addPass(createNovaGPULowerMemorySpacePass());
-      
-      // Full LLVM lowering inside the GPU module
+
+      // Kernel lowering order:
+      //   1. Vector → SCF  (multi-dim transfer_read/write → scf.for + affine.apply;
+      //      MUST run while all types are still in index/memref form so that the
+      //      affine.apply ops it generates can be lowered cleanly in step 2)
+      //   2. LowerAffine   (lower affine.apply from VectorToSCF to arith.addi/muli;
+      //      MUST run BEFORE ConvertIndexToLLVM — once index→i64 has run, the
+      //      affine.apply operands become unrealized_conversion_cast(i64→index) and
+      //      createReconcileUnrealizedCastsPass cannot fold through the arithmetic,
+      //      leaving "builtin.unrealized_conversion_cast" in llvm.func and causing
+      //      LLVM Translation failure)
+      //   3. SCF → CF      (scf.for/if → cf.br before LLVM sees them)
+      //   4. Index → LLVM  (index → i64; introduces unrealized_conversion_cast)
+      //   5. Arith → LLVM
+      //   6. ExpandStridedMetadata (2nd pass: catches new memrefs from arith
+      //      lowering; may introduce more affine.apply for offset arithmetic)
+      //   7. LowerAffine   (second sweep: lower any affine.apply from step 6)
+      //   8. Index → LLVM  (convert index results produced by step 7)
+      //   9. Vector → LLVM (simple 1D loads/stores left after VectorToSCF)
+      //  10. ReconcileUnrealizedCasts
+      //  11. GpuOps → NVVM
+      //  12. Math / UB → LLVM
+      //  13. ReconcileUnrealizedCasts (second sweep: from NVVM lowering)
+      //  14. PromoteGlobalsToShared
+      gpuPm.addPass(mlir::createConvertVectorToSCFPass());
+      gpuPm.addNestedPass<gpu::GPUFuncOp>(createLowerAffinePass());
       gpuPm.addPass(createSCFToControlFlowPass());
       gpuPm.addPass(createConvertIndexToLLVMPass());
       gpuPm.addPass(createArithToLLVMConversionPass());
       gpuPm.addPass(memref::createExpandStridedMetadataPass());
-      
+      gpuPm.addNestedPass<gpu::GPUFuncOp>(createLowerAffinePass());
+      gpuPm.addPass(createConvertIndexToLLVMPass());
       gpuPm.addPass(mlir::createConvertVectorToLLVMPass());
-      
+      gpuPm.addPass(createReconcileUnrealizedCastsPass());
+
       ConvertGpuOpsToNVVMOpsOptions nvvmOpts;
       gpuPm.addPass(createConvertGpuOpsToNVVMOps(nvvmOpts));
       gpuPm.addPass(createConvertMathToLLVMPass());
       gpuPm.addPass(createUBToLLVMConversionPass());
       gpuPm.addPass(createReconcileUnrealizedCastsPass());
-      
       // Promote __global_memory__ globals from device global (AS 0) to
       // shared memory (AS 3). Must run after full LLVM lowering.
       gpuPm.addPass(createNovaGPUPromoteGlobalsToSharedPass());
@@ -484,8 +582,19 @@ namespace mlir::nova
     //         the LLVM lowering cannot convert.
     pm.addPass(createNovaGPULowerMemorySpacePass());
 
-    // 13.4b — Lower gpu.* host ops (gpu.alloc, gpu.launch_func, etc.) to LLVM
-    //          runtime calls (mgpuMemAlloc, mgpuLaunchKernel, etc.).
+
+    // 13.4b — Lower gpu.* host ops (gpu.alloc, gpu.launch_func, gpu.dealloc,
+    //          gpu.memcpy) to LLVM runtime calls.
+    //
+    // Two-pass strategy (mirrors Gpupipeline.cpp):
+    //   1. createGpuRuntimeLoweringPass() — Nova-custom pass that converts
+    //      gpu.alloc → cudaMallocAsync, gpu.dealloc → cudaFreeAsync,
+    //      gpu.memcpy → cudaMemcpyAsync, etc.  Works directly on memref types
+    //      so it MUST run before any LLVM type conversion.
+    //   2. createGpuToLLVMConversionPass() — MLIR standard pass that converts
+    //      gpu.launch_func → mgpuLaunchKernel runtime calls.  Also runs before
+    //      full LLVM type conversion for the same reason.
+    pm.addPass(mlir::nova::createGpuRuntimeLoweringPass());
     GpuToLLVMConversionPassOptions hostOpts;
     pm.addPass(createGpuToLLVMConversionPass(hostOpts));
     pm.addPass(createReconcileUnrealizedCastsPass());
@@ -493,8 +602,13 @@ namespace mlir::nova
     pm.addPass(createCSEPass());
 
     // 13.5 — Lower remaining host dialects to LLVM.
+    //
+    // LowerAffine + SCFToControlFlow must precede ArithToLLVM because
+    // createConvertVectorToSCFPass (Step 12.8) introduces affine.apply and
+    // scf.for loops on the host side for vector transfer-to-loop lowering.
     {
       auto &funcPm = pm.nest<func::FuncOp>();
+      funcPm.addPass(createLowerAffinePass());
       funcPm.addPass(createSCFToControlFlowPass());
       funcPm.addPass(createArithToLLVMConversionPass());
       funcPm.addPass(memref::createExpandStridedMetadataPass());
@@ -502,6 +616,9 @@ namespace mlir::nova
     pm.addPass(createConvertControlFlowToLLVMPass());
     pm.addPass(createFinalizeMemRefToLLVMConversionPass());
     pm.addPass(createConvertFuncToLLVMPass());
+
+    // Dynamic ABI wrapper generation for JIT.
+    // Must run AFTER ConvertFuncToLLVM so it can find and wrap the entry point.
     pm.addPass(mlir::nova::createGenerateDynamicWrapperPass());
     pm.addPass(createReconcileUnrealizedCastsPass());
     pm.addPass(createCanonicalizerPass());
@@ -534,17 +651,42 @@ namespace mlir::nova
     registerNovaConvertSharedMemAllocsPass();
     registerNovaGPUMapForallToGPUPass();
     registerNovaGPULowerMemorySpacePass();
+    registerNovaWarpShuffleReductionPass();
     registerNovaGPUFillCopyForwardingPass();
     registerNovaGPUCoalesceWorkgroupBuffersPass();
 
     // Vectorization
+    registerNovaGPUPackToIntrinsicsPass();
     registerNovaGPUGenericVectorizationPass();
     registerNovaGPUSubsetHoistingPass();
     registerNovaGPUVectorizeMemrefCopyPass();
+    registerNovaGPUVectorDistributePass();
     registerNovaGPUUnrollToIntrinsicsPass();
 
     // Register the full optimized pipeline as a named pipeline so it can be
     // invoked from mlir-opt with --nova-gpu-optimized-pipeline.
+
+
+    // nova-scf-loop-unroll: wraps mlir::scf::loopUnrollByFactor.
+    // Usage from nova-opt: --nova-scf-loop-unroll
+    mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+        return mlir::nova::createNovaScfLoopUnrollPass();
+    });
+
+    // scf-for-loop-specialization: already registered by registerAllPasses()
+    // in nova-opt.cpp, but registered here explicitly so it appears in the
+    // Nova pass list when --help is run against the pipeline.
+    mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+        return mlir::createForLoopSpecializationPass();
+    });
+
+    // scf-for-loop-peeling: peels the last partial iteration off each scf.for.
+    // Usage from nova-opt: --scf-for-loop-peeling
+    mlir::registerPass([]() -> std::unique_ptr<mlir::Pass> {
+        return mlir::createForLoopPeelingPass();
+    });
+
+
     PassPipelineRegistration<>(
         "nova-gpu-optimized-pipeline",
         "Nova GPU Optimized Pipeline (tile+fuse → normalize → bufferize → "

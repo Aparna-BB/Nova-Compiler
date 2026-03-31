@@ -129,7 +129,7 @@ def Nova_CompareOp:Op<Nova_Dialect,"compare",[Pure,DeclareOpInterfaceMethods<Inf
  ];
  let skipDefaultBuilders=1;
   let hasVerifier=1;
-  let hasCanonicalizer=1; 
+
   let extraClassDeclaration = [{
   }];
 
@@ -607,7 +607,6 @@ class Nova_BinaryOp<string mnemonic, list<Trait> commonTraits = []>:
     $lhs `,` $rhs attr-dict `:` type($lhs) `,` type($rhs) 
   }];
 
-  let hasCanonicalizer = 1;
   let hasVerifier = 1;
 
   let extraClassDeclaration = [{
@@ -711,7 +710,6 @@ def Nova_MinOp : Nova_BinaryOp<"min", [Commutative,NoComplexOperands]> {
 }
 
 def Nova_AndOp : Nova_BinaryOp<"and", [Commutative,NoComplexOperands]> {
-  let hasCanonicalizer = 1;
   let summary = "Elementwise logical AND";
   let description = [{
     Performs element-wise logical AND operation on tensors.
@@ -723,7 +721,6 @@ def Nova_AndOp : Nova_BinaryOp<"and", [Commutative,NoComplexOperands]> {
 }
 
 def Nova_OrOp : Nova_BinaryOp<"or", [Commutative,NoComplexOperands]> {
-  let hasCanonicalizer = 1;
   let summary = "Elementwise logical OR";
   let description = [{
     Performs element-wise logical OR operation on tensors.
@@ -735,7 +732,6 @@ def Nova_OrOp : Nova_BinaryOp<"or", [Commutative,NoComplexOperands]> {
 }
 
 def Nova_XorOp : Nova_BinaryOp<"xor", [Commutative,NoComplexOperands]> {
-  let hasCanonicalizer = 1;
   let summary = "Elementwise logical XOR";
   let description = [{
     Performs element-wise logical XOR operation on tensors.
@@ -870,7 +866,7 @@ def Nova_SceOp :Op<Nova_Dialect,"sce",[Pure,DeclareOpInterfaceMethods<InferTypeO
   }];
   
   let arguments = (ins Nova_Tensor:$logits, Nova_Tensor:$targets);
-  let results = (outs Nova_Tensor:$result);
+  let results = (outs  Nova_Tensor:$softmax,Nova_Tensor:$result);
 
   let assemblyFormat = [{
     $logits `,` $targets attr-dict `:` type($logits) `,` type($targets) 
@@ -1057,22 +1053,21 @@ def Nova_SceBackwardOp : Op<Nova_Dialect, "sce_backward",
     targets: tensor<[...] x int>           
 
     Example:
-      %grad = nova.sce_backward %logits, %targets {dim = -1}
+      %grad = nova.sce_backward %softmax, %targets {dim = -1}
         : tensor<4x128x50304xf32>, tensor<4x128xi32>
   }];
 
-  let arguments = (ins Nova_Tensor:$logits, Nova_Tensor:$targets,
+  let arguments = (ins Nova_Tensor:$softmax, Nova_Tensor:$targets,
                        DefaultValuedAttr<I64Attr, "-1">:$dim);
   let results = (outs Nova_Tensor:$grad_logits);
 
   let assemblyFormat = [{
-    $logits `,` $targets attr-dict `:` type($logits) `,` type($targets)
+    $softmax  `,` $targets attr-dict `:` type($softmax) `,` type($targets)
   }];
 
   let hasVerifier = 1;
   let hasFolder = 1;
 }
-
 
 //===----------------------------------------------------------------------===//
 // FusionBarrierOp

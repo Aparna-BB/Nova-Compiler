@@ -241,6 +241,47 @@ struct ConvertMemRefToGpuPass
       store.erase();
     }
 
+    // 5.5. Fix host-side memref.load ops that target gpu.alloc'd buffers.
+    //    Convert: %val = memref.load %gpu_buf[indices...]
+    //    Into:    %host = memref.alloca; 
+    //             gpu.memcpy %host, %gpu_buf;
+    //             %val = memref.load %host[indices...]
+    SmallVector<memref::LoadOp> loadsToFix;
+    module->walk([&](memref::LoadOp load) {
+      if (isInsideGpuRegion(load))
+        return;
+      Value target = load.getMemref();
+      if (target.getDefiningOp<gpu::AllocOp>())
+        loadsToFix.push_back(load);
+    });
+
+    for (auto load : loadsToFix) {
+      Location loc = load.getLoc();
+      Value gpuBuf = load.getMemref();
+      auto memrefType = cast<MemRefType>(gpuBuf.getType());
+
+      // Hoist alloca similar to store fix
+      Operation *allocaInsertPt = load.getOperation();
+      Operation *parent = load->getParentOp();
+      while (parent && !isa<func::FuncOp>(parent)) {
+        if (isa<scf::ForOp, scf::ForallOp, scf::WhileOp>(parent))
+          allocaInsertPt = parent;
+        parent = parent->getParentOp();
+      }
+
+      OpBuilder builder(allocaInsertPt);
+      auto hostBuf = builder.create<memref::AllocaOp>(loc, memrefType);
+
+      builder.setInsertionPoint(load);
+      // Copy from device to host.
+      builder.create<gpu::MemcpyOp>(loc, /*asyncToken=*/Type(),
+                                    /*asyncDeps=*/ValueRange{},
+                                    /*dst=*/hostBuf, /*src=*/gpuBuf);
+
+      // Load from host buffer instead of device.
+      load.getMemrefMutable().assign(hostBuf);
+    }
+
     // 6. Copy host-side memref.get_global constants to GPU memory before
     //    they are passed to gpu.launch_func arguments.
     //    After kernel outlining (Step 12), constants that were used inside

@@ -180,6 +180,9 @@ std::unique_ptr<Pass> createNovaGPUPromoteGlobalsToSharedPass();
 void registerNovaGPUPromoteGlobalsToSharedPass();
 
 
+std::unique_ptr<Pass> createNovaWarpShuffleReductionPass();
+void registerNovaWarpShuffleReductionPass();
+
 std::unique_ptr<Pass> createNovaGPUFillCopyForwardingPass();
 void registerNovaGPUFillCopyForwardingPass();
 
@@ -190,6 +193,15 @@ void registerNovaGPUCoalesceWorkgroupBuffersPass();
 // Vectorization Passes
 // ---------------------------------------------------------------------------
 
+/// Repacks linalg.generic contraction ops whose lowering_config carries a
+/// non-zero mma_kind into inner tile shapes matching the MMA intrinsic
+/// (e.g. {16,16,16} for WMMA_F32, {16,8,16} for MMA_SYNC_F16).
+/// Prerequisite for NovaGPUUnrollToIntrinsicsPass: the unroll pass only fires
+/// once the inner loop has the exact native MMA shape.
+/// Must run BEFORE GenericVectorization (still linalg form).
+std::unique_ptr<Pass> createNovaGPUPackToIntrinsicsPass();
+void registerNovaGPUPackToIntrinsicsPass();
+
 /// Vectorizes linalg operations using IREE-style Generic Vectorization.
 std::unique_ptr<Pass> createNovaGPUGenericVectorizationPass();
 void registerNovaGPUGenericVectorizationPass();
@@ -198,11 +210,20 @@ void registerNovaGPUGenericVectorizationPass();
 std::unique_ptr<Pass> createNovaGPUSubsetHoistingPass();
 void registerNovaGPUSubsetHoistingPass();
 
+/// Distributes warp-level vector ops across threads (SIMD-to-SIMT).
+/// Lowers vector.contract → outer-product chains, then flattens to 1-D
+/// vectors suitable for thread-level LLVM/NVVM lowering.
+/// Must run AFTER UnrollToIntrinsics.
+std::unique_ptr<Pass> createNovaGPUVectorDistributePass();
+void registerNovaGPUVectorDistributePass();
+
 /// Optimized copies using 128-bit vector loads/stores.
 std::unique_ptr<Pass> createNovaGPUVectorizeMemrefCopyPass();
 void registerNovaGPUVectorizeMemrefCopyPass();
 
-/// Unrolls high-level vector ops to hardware-specific widths (FMA/MMA).
+/// Unrolls vector.contract to the native MMA shape read from the op's
+/// lowering_config (mma_kind attribute). Falls back to {16,16,16} when no
+/// config is present. Must run AFTER PackToIntrinsics, BEFORE VectorDistribute.
 std::unique_ptr<Pass> createNovaGPUUnrollToIntrinsicsPass();
 void registerNovaGPUUnrollToIntrinsicsPass();
 

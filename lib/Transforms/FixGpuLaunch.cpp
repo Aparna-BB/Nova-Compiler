@@ -331,6 +331,8 @@ public:
           current = collapseOp.getSrc();
         } else if (auto castOp = current.getDefiningOp<memref::CastOp>()) {
           current = castOp.getSource();
+        } else if (auto reinterpretCastOp = current.getDefiningOp<memref::ReinterpretCastOp>()) {
+          current = reinterpretCastOp.getSource();
         } else if (auto subviewOp = current.getDefiningOp<memref::SubViewOp>()) {
           current = subviewOp.getSource();
         } else if (auto allocTensor = current.getDefiningOp<bufferization::ToTensorOp>()) {
