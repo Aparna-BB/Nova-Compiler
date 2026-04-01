@@ -17,11 +17,21 @@
 //       * #gpu.address_space<workgroup>  → memref.alloc   (shared SRAM),
 //         hoisted above any enclosing scf.for to avoid per-iteration
 //         reallocation of statically-partitioned shared memory.
+//       * #gpu.address_space<workgroup>  → memref.alloc   (shared SRAM),
+//         hoisted above any enclosing scf.for to avoid per-iteration
+//         reallocation of statically-partitioned shared memory.
 //       * #gpu.address_space<private>   → memref.alloca  (per-thread register)
 //         BUT only when the insertion point is inside an scf.forall kernel;
 //         at function scope, falls back to memref.alloc (global memory).
 //       * no memory space specified     → memref.alloc   (default/global)
 //     - GPU-aware copy function:
+//       * inside scf.forall → linalg.copy (expands to load/store loops,
+//         avoids host-only @memrefCopy symbol inside gpu.func)
+//       * outside scf.forall → memref.copy (host runtime path)
+//     - Barriers are NOT inserted during bufferization (gpu.barrier has
+//       "unknown side effects" that break OneShotBufferize analysis).
+//       They are inserted post-bufferization by
+//       NovaGPUInsertWorkgroupBarriersPass.
 //       * inside scf.forall → linalg.copy (expands to load/store loops,
 //         avoids host-only @memrefCopy symbol inside gpu.func)
 //       * outside scf.forall → memref.copy (host runtime path)
@@ -226,11 +236,17 @@ static LogicalResult gpuCopyFn(OpBuilder &builder, Location loc, Value from,
       if (memRefType.getRank() == 0) {
         // Scalar (rank-0) copy: hoist the load outside the forall if `from`
         // is defined outside the kernel, then store inside.
+        // Scalar (rank-0) copy: hoist the load outside the forall if `from`
+        // is defined outside the kernel, then store inside.
         bool isDefinedOutside = true;
         if (Operation *defOp = from.getDefiningOp()) {
           if (parent->isAncestor(defOp))
             isDefinedOutside = false;
+          if (parent->isAncestor(defOp))
+            isDefinedOutside = false;
         } else if (auto arg = llvm::dyn_cast<BlockArgument>(from)) {
+          if (parent->isAncestor(arg.getOwner()->getParentOp()))
+            isDefinedOutside = false;
           if (parent->isAncestor(arg.getOwner()->getParentOp()))
             isDefinedOutside = false;
         }

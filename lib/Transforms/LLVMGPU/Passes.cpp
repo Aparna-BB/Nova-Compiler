@@ -55,8 +55,14 @@
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVMPass.h"
 #include "mlir/Dialect/SCF/Transforms/Passes.h"
+#include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVMPass.h"
+#include "mlir/Dialect/SCF/Transforms/Passes.h"
 #include "mlir/Target/LLVMIR/Dialect/GPU/GPUToLLVMIRTranslation.h"
 #include "Compiler/Transforms/FixGpuLaunch.h"
+
+#include "Compiler/Transforms/LLVMGPU/LoopSplit.h"
+#include "Compiler/Transforms/LLVMGPU/NovaScfLoopUnroll.h"
+#include "Compiler/Transforms/LLVMGPU/NovaScfLoopVectorize.h"
 
 #include "Compiler/Transforms/LLVMGPU/LoopSplit.h"
 #include "Compiler/Transforms/LLVMGPU/NovaScfLoopUnroll.h"
@@ -190,9 +196,10 @@ namespace mlir::nova
     // IREE performs the same fusion before its tile-and-fuse pipeline.
     // -------------------------------------------------------------------------
     // pm.addPass(createLinalgElementwiseOpFusionPass());
-    // pm.addNestedPass<mlir::func::FuncOp>(createNovaFuseReductionIntoProducerPass());
+    pm.addNestedPass<mlir::func::FuncOp>(createNovaFuseReductionIntoProducerPass());
     pm.addNestedPass<mlir::func::FuncOp>(createNovaElementwiseOpFusionPass());
     pm.addNestedPass<mlir::func::FuncOp>(createNovaCheckInsParallelFuse());
+    pm.addNestedPass<mlir::func::FuncOp>(createNovaMultiConsumerFusion());
     pm.addNestedPass<mlir::func::FuncOp>(createNovaLinalgHorizontalFusionPass());
     // pm.addNestedPass<mlir::func::FuncOp>(createNovaLinalgVerticalFusionPass());
 
@@ -218,6 +225,8 @@ namespace mlir::nova
     // -------------------------------------------------------------------------
     pm.addNestedPass<func::FuncOp>(
         createNovaGPUSelectLoweringStrategyPass(arch));
+
+    // pm.addNestedPass<func::FuncOp>(createNovaAccumulationFusionPass(arch));
 
     // -------------------------------------------------------------------------
     // Step 1: Tile and distribute to workgroups
@@ -380,7 +389,7 @@ namespace mlir::nova
     // degenerate foralls inside thread-mapped contexts cause the transform
     // interpreter to fail. Re-running normalize-loop-bounds eliminates them.
     // -------------------------------------------------------------------------
-       pm.addNestedPass<func::FuncOp>(createNovaNormalizeLoopBoundsPass());
+    pm.addNestedPass<func::FuncOp>(createNovaNormalizeLoopBoundsPass());
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
 
@@ -389,7 +398,7 @@ namespace mlir::nova
     pm.addNestedPass<func::FuncOp>(createCanonicalizerPass());
     pm.addPass(createCSEPass());
 
-   pm.addNestedPass<func::FuncOp>(createNovaGPUCoalesceWorkgroupBuffersPass());
+    pm.addNestedPass<func::FuncOp>(createNovaGPUCoalesceWorkgroupBuffersPass());
     pm.addNestedPass<func::FuncOp>(createCanonicalizerPass());
     pm.addPass(createCSEPass());
    
@@ -416,7 +425,8 @@ namespace mlir::nova
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
 
-
+    pm.addNestedPass<mlir::func::FuncOp>(createNovaRepositionStorePass());
+    
     // start of my Pass
     
 
@@ -443,6 +453,17 @@ namespace mlir::nova
     // pm.addNestedPass<func::FuncOp>(mlir::nova::createNovaScfLoopUnrollPass(4));
     // pm.addPass(createCanonicalizerPass());
     // pm.addPass(createCSEPass());
+
+
+    // // end of my pass
+
+
+
+
+
+
+
+   
 
     // -------------------------------------------------------------------------
     // Step 11: Insert gpu.barrier at workgroup memory write→read transitions
@@ -588,6 +609,7 @@ namespace mlir::nova
       gpuPm.addPass(createConvertMathToLLVMPass());
       gpuPm.addPass(createUBToLLVMConversionPass());
       gpuPm.addPass(createReconcileUnrealizedCastsPass());
+      gpuPm.addPass(createConvertVectorToLLVMPass());
       // Promote __global_memory__ globals from device global (AS 0) to
       // shared memory (AS 3). Must run after full LLVM lowering.
       // gpuPm.addPass(createNovaGPUPromoteGlobalsToSharedPass());

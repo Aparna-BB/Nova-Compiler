@@ -9,6 +9,10 @@ add_mlir_library(NovaLLVMGPUTransforms
   LoopSplit.cpp
   NovaScfLoopUnroll.cpp
   NovaScfLoopVectorize.cpp
+  NovaWarpShuffleReduction.cpp
+  LoopSplit.cpp
+  NovaScfLoopUnroll.cpp
+  NovaScfLoopVectorize.cpp
   NovaGPUApplyTilingLevelReduction.cpp
   # GAP 2: Erase fusion barriers before bufferization
   NovaGPUEraseFusionBarriers.cpp
@@ -52,10 +56,15 @@ add_mlir_library(NovaLLVMGPUTransforms
   NovaElementwiseOpFusionPass.cpp
   # parallel fusion case with same inputs
   NovaCheckInsParallelFuse.cpp
+  # multi-consumer fusion case
+  NovaMultiConsumerFusion.cpp
   # horizontal fusion pass for reduction cases
   NovaLinalgFusion.cpp
   # vertical fusion pass for reduction producer and parallel consumer case
   NovaVerticalFusion.cpp
+  NovaAccumulationFusion.cpp
+  # repsositioning pass to move stores after fusion
+  NovaRepositionStore.cpp
 
   ADDITIONAL_HEADER_DIRS
   ${PROJECT_SOURCE_DIR}/include
