@@ -408,6 +408,7 @@ namespace mlir::nova
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
 
+
     // -------------------------------------------------------------------------
     // Step 10: Lower remaining linalg → scf loops
     // -------------------------------------------------------------------------
@@ -458,6 +459,30 @@ namespace mlir::nova
     
     pm.addPass(nova::createConvertMemRefToGpuPass());
     pm.addPass(createCanonicalizerPass());
+
+    // -------------------------------------------------------------------------
+    // Step 12.4: Sink wide-vector constants into gpu.launch bodies
+    //
+    // MMA accumulator vectorization produces ub.poison : vector<64xf32> at
+    // function scope. GpuKernelOutliningPass would outline this as a kernel
+    // parameter — NVPTX cannot lower vectors > 128 bits as parameters,
+    // generating llvm.mlir.poison, demoting all __shared__ memory, hanging.
+    // Must run IMMEDIATELY before outlining, after all other transforms.
+    // -------------------------------------------------------------------------
+    pm.addNestedPass<func::FuncOp>(createNovaGPUSinkVectorConstantsPass());
+    // NOTE: No canonicalizer here — it might re-hoist ub.poison back to
+    // function scope, undoing the sink. Keep sink output as-is for outlining.
+
+    // DEBUG: dump IR after sink pass, immediately before kernel outlining.
+    struct PreOutlineDumpPass : public PassWrapper<PreOutlineDumpPass, OperationPass<mlir::ModuleOp>> {
+      MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PreOutlineDumpPass)
+      void runOnOperation() override {
+        std::error_code ec;
+        llvm::raw_fd_ostream dest("pre_outline_ir.mlir", ec, llvm::sys::fs::OpenFlags(0));
+        if (!ec) { getOperation().print(dest); dest.flush(); }
+      }
+    };
+    pm.addPass(std::make_unique<PreOutlineDumpPass>());
 
     // -------------------------------------------------------------------------
     // Step 12.5: Outline gpu.launch bodies into gpu.module kernels
@@ -565,7 +590,7 @@ namespace mlir::nova
       gpuPm.addPass(createReconcileUnrealizedCastsPass());
       // Promote __global_memory__ globals from device global (AS 0) to
       // shared memory (AS 3). Must run after full LLVM lowering.
-      gpuPm.addPass(createNovaGPUPromoteGlobalsToSharedPass());
+      // gpuPm.addPass(createNovaGPUPromoteGlobalsToSharedPass());
     }
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
@@ -614,6 +639,18 @@ namespace mlir::nova
       funcPm.addPass(memref::createExpandStridedMetadataPass());
     }
     pm.addPass(createConvertControlFlowToLLVMPass());
+
+    // DEBUG: dump IR just before FinalizeMemRefToLLVM to find surviving workgroup memrefs
+    struct PreFinalizeDumpPass : public PassWrapper<PreFinalizeDumpPass, OperationPass<mlir::ModuleOp>> {
+      MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PreFinalizeDumpPass)
+      void runOnOperation() override {
+        std::error_code ec;
+        llvm::raw_fd_ostream dest("pre_finalize_ir.mlir", ec, llvm::sys::fs::OpenFlags(0));
+        if (!ec) { getOperation().print(dest); dest.flush(); }
+      }
+    };
+    pm.addPass(std::make_unique<PreFinalizeDumpPass>());
+
     pm.addPass(createFinalizeMemRefToLLVMConversionPass());
     pm.addPass(createConvertFuncToLLVMPass());
 
@@ -650,6 +687,7 @@ namespace mlir::nova
     registerNovaEliminateEmptyTensorsPass();
     registerNovaConvertSharedMemAllocsPass();
     registerNovaGPUMapForallToGPUPass();
+    registerNovaGPUSinkVectorConstantsPass();
     registerNovaGPULowerMemorySpacePass();
     registerNovaWarpShuffleReductionPass();
     registerNovaGPUFillCopyForwardingPass();
@@ -728,7 +766,23 @@ namespace mlir::nova
     pm.addNestedPass<func::FuncOp>(createNovaEliminateEmptyTensorsPass());
     pm.addNestedPass<func::FuncOp>(
         bufferization::createEmptyTensorToAllocTensorPass());
+
+    // DEBUG: dump alloc_tensor patterns before InferMemorySpace
+    struct PreInferDumpPass : public PassWrapper<PreInferDumpPass, OperationPass<mlir::ModuleOp>> {
+      MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PreInferDumpPass)
+      void runOnOperation() override {
+        std::error_code ec;
+        llvm::raw_fd_ostream dest("pre_infer_ir.mlir", ec, llvm::sys::fs::OpenFlags(0));
+        if (!ec) { getOperation().print(dest); dest.flush(); }
+      }
+    };
+    pm.addPass(std::make_unique<PreInferDumpPass>());
+
     pm.addNestedPass<func::FuncOp>(createNovaGPUInferMemorySpacePass());
+
+    pm.addNestedPass<func::FuncOp>(
+        memref::createResolveShapedTypeResultDimsPass());
+    pm.addNestedPass<func::FuncOp>(createCanonicalizerPass());
 
     // GPU-aware comprehensive bufferize (module-level).
     // Erases nova.fusion_barrier, converts function boundaries with identity

@@ -165,6 +165,11 @@ void registerNovaConvertSharedMemAllocsPass();
 std::unique_ptr<Pass> createNovaGPUMapForallToGPUPass();
 void registerNovaGPUMapForallToGPUPass();
 
+// Sinks wide-vector ub.poison/constants from function scope into gpu.launch
+// bodies to prevent NVPTX from failing on kernel parameters > 128 bits.
+std::unique_ptr<Pass> createNovaGPUSinkVectorConstantsPass();
+void registerNovaGPUSinkVectorConstantsPass();
+
 // Converts #gpu.address_space attributes on memref types to integer address
 // spaces appropriate for NVVM/LLVM lowering.
 // private → generic address space 0 (avoids LLVM LSR ScalarEvolution issues

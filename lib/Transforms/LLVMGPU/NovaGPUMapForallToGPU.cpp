@@ -23,6 +23,7 @@
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/UB/IR/UBOps.h"
 #include "mlir/IR/IRMapping.h"
 #include "llvm/Support/Debug.h"
 
@@ -424,6 +425,126 @@ std::unique_ptr<Pass> createNovaGPUMapForallToGPUPass() {
 
 void registerNovaGPUMapForallToGPUPass() {
   PassRegistration<NovaGPUMapForallToGPUPass>();
+}
+
+// ===== NovaGPUSinkVectorConstantsPass ======================================
+//
+// Sinks ub.poison and arith.constant ops that produce large vector types
+// (wider than 128 bits) from the function body into each gpu.launch that
+// uses them. NVPTX cannot lower wide vector types (e.g. vector<64xf32>)
+// as kernel parameters — doing so generates llvm.mlir.poison and causes
+// all __shared__ memory allocations to be demoted, hanging the kernel.
+//
+// The MMA accumulator vectorization path produces:
+//   %0 = ub.poison : vector<64xf32>   // at function scope
+//   gpu.launch { ... uses %0 ... }
+// GpuKernelOutliningPass then passes %0 as a parameter → NVPTX fail.
+//
+// After this pass:
+//   gpu.launch {
+//     %0 = ub.poison : vector<64xf32>  // inside launch body
+//     ... uses %0 ...
+//   }                                   // no wide-vector parameter passed
+//
+// ============================================================================
+
+struct NovaGPUSinkVectorConstantsPass
+    : public PassWrapper<NovaGPUSinkVectorConstantsPass,
+                         OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUSinkVectorConstantsPass)
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<gpu::GPUDialect, arith::ArithDialect>();
+  }
+
+  void runOnOperation() override {
+    func::FuncOp funcOp = getOperation();
+
+    // Collect all gpu.launch ops.
+    SmallVector<gpu::LaunchOp> launches;
+    funcOp.walk([&](gpu::LaunchOp launch) { launches.push_back(launch); });
+    if (launches.empty())
+      return;
+
+    IRRewriter rewriter(funcOp.getContext());
+
+    for (gpu::LaunchOp launch : launches) {
+      // Find all values defined OUTSIDE the launch but used INSIDE it that
+      // are ub.poison or arith.constant with a vector type > 128 bits.
+      // Walk the launch body and collect such defining ops.
+      SmallVector<Operation *> toSink;
+      launch.walk([&](Operation *op) {
+        for (Value operand : op->getOperands()) {
+          Operation *defOp = operand.getDefiningOp();
+          if (!defOp)
+            continue;
+          // Must be defined outside this launch.
+          if (launch->isAncestor(defOp))
+            continue;
+          // Must be ub.poison or arith.constant.
+          if (!isa<ub::PoisonOp, arith::ConstantOp>(defOp))
+            continue;
+          // Must produce a vector type wider than 128 bits.
+          if (defOp->getNumResults() != 1)
+            continue;
+          auto vt = dyn_cast<VectorType>(defOp->getResultTypes()[0]);
+          if (!vt)
+            continue;
+          unsigned totalBits =
+              vt.getNumElements() *
+              vt.getElementType().getIntOrFloatBitWidth();
+          if (totalBits <= 128)
+            continue;
+          // Only sink once per defining op.
+          if (llvm::find(toSink, defOp) == toSink.end())
+            toSink.push_back(defOp);
+        }
+      });
+
+      // Clone each candidate into the entry block of the launch body.
+      // Inserting at the start of the entry block guarantees dominance over
+      // ALL uses inside the launch, including those in deeply nested regions
+      // (scf.for, scf.if, etc.).  isBeforeInBlock cannot be used across
+      // different nested blocks and is therefore avoided entirely.
+      Block &launchEntry = launch.getBody().front();
+      for (Operation *defOp : toSink) {
+        // Verify there is at least one use inside the launch.
+        bool hasUseInsideLaunch = false;
+        for (OpOperand &use : defOp->getResult(0).getUses()) {
+          if (launch->isAncestor(use.getOwner())) {
+            hasUseInsideLaunch = true;
+            break;
+          }
+        }
+        if (!hasUseInsideLaunch)
+          continue;
+
+        rewriter.setInsertionPointToStart(&launchEntry);
+        Operation *cloned = rewriter.clone(*defOp);
+        // Replace ALL uses inside the launch with the cloned value.
+        defOp->getResult(0).replaceUsesWithIf(
+            cloned->getResult(0), [&](OpOperand &use) {
+              return launch->isAncestor(use.getOwner());
+            });
+      }
+    }
+  }
+
+  StringRef getArgument() const override {
+    return "nova-gpu-sink-vector-constants";
+  }
+  StringRef getDescription() const override {
+    return "Sink wide-vector ub.poison/constants into gpu.launch to avoid "
+           "NVPTX kernel parameter lowering failures";
+  }
+};
+
+std::unique_ptr<Pass> createNovaGPUSinkVectorConstantsPass() {
+  return std::make_unique<NovaGPUSinkVectorConstantsPass>();
+}
+
+void registerNovaGPUSinkVectorConstantsPass() {
+  PassRegistration<NovaGPUSinkVectorConstantsPass>();
 }
 
 } // namespace mlir::nova

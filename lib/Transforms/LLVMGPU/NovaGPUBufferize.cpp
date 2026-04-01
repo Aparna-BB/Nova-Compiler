@@ -46,6 +46,7 @@
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Pass/Pass.h"
@@ -247,6 +248,47 @@ static LogicalResult gpuCopyFn(OpBuilder &builder, Location loc, Value from,
         }
       }
     }
+
+    // Fix shape mismatches between source and destination.
+    //
+    // gpuRequireMemSpaceAllocationFn converts dynamic private alloc_tensors
+    // (e.g. tensor<4x?xf32>) to static allocas (memref<4x4xf32>) because
+    // NVPTX cannot do dynamic stack allocation.  When OneShotBufferize
+    // lowers tensor.insert_slice, it calls this copy function with:
+    //   from = static alloca (4x4)
+    //   to   = dynamic subview of workgroup buffer (4x?)
+    //
+    // convert-linalg-to-loops resolves the dimension conflict by preferring
+    // the static size (4), causing out-of-bounds writes that overwrite
+    // zero-padding in the destination tile.
+    //
+    // Fix: subview the static source to match the destination's dynamic shape.
+    auto fromType = cast<MemRefType>(from.getType());
+    auto toType = cast<MemRefType>(to.getType());
+    if (fromType.getRank() == toType.getRank() && fromType.getRank() > 0) {
+      bool needsSubview = false;
+      int rank = fromType.getRank();
+      SmallVector<OpFoldResult> offsets(rank, builder.getIndexAttr(0));
+      SmallVector<OpFoldResult> strides(rank, builder.getIndexAttr(1));
+      SmallVector<OpFoldResult> sizes;
+      for (int i = 0; i < rank; ++i) {
+        if (!fromType.isDynamicDim(i) && toType.isDynamicDim(i)) {
+          // Source is static, dest is dynamic → use dest's dynamic size
+          sizes.push_back(
+              builder.create<memref::DimOp>(loc, to, i).getResult());
+          needsSubview = true;
+        } else if (!fromType.isDynamicDim(i)) {
+          sizes.push_back(builder.getIndexAttr(fromType.getDimSize(i)));
+        } else {
+          sizes.push_back(
+              builder.create<memref::DimOp>(loc, from, i).getResult());
+        }
+      }
+      if (needsSubview)
+        from = builder.create<memref::SubViewOp>(loc, from, offsets, sizes,
+                                                 strides);
+    }
+
     linalg::CopyOp::create(builder, loc, from, to);
   } else {
     memref::CopyOp::create(builder, loc, from, to);
@@ -368,6 +410,19 @@ static bool hasNonAtomicWorkgroupStores(Operation *op) {
         found = true;
     });
   }
+  // vector.transfer_write / vector.store to workgroup memory.
+  if (!found) {
+    op->walk([&](vector::TransferWriteOp writeOp) {
+      if (auto mt = dyn_cast<MemRefType>(writeOp.getBase().getType()))
+        if (isWorkgroupMemref(mt)) found = true;
+    });
+  }
+  if (!found) {
+    op->walk([&](vector::StoreOp storeOp) {
+      if (isWorkgroupMemref(cast<MemRefType>(storeOp.getBase().getType())))
+        found = true;
+    });
+  }
   return found;
 }
 
@@ -400,6 +455,19 @@ static bool hasWorkgroupLoads(Operation *op) {
   if (!found) {
     op->walk([&](memref::CopyOp copyOp) {
       if (isWorkgroupMemref(cast<MemRefType>(copyOp.getSource().getType())))
+        found = true;
+    });
+  }
+  // vector.transfer_read / vector.load from workgroup memory.
+  if (!found) {
+    op->walk([&](vector::TransferReadOp readOp) {
+      if (auto mt = dyn_cast<MemRefType>(readOp.getBase().getType()))
+        if (isWorkgroupMemref(mt)) found = true;
+    });
+  }
+  if (!found) {
+    op->walk([&](vector::LoadOp loadOp) {
+      if (isWorkgroupMemref(cast<MemRefType>(loadOp.getBase().getType())))
         found = true;
     });
   }
@@ -479,10 +547,30 @@ struct NovaGPUInsertWorkgroupBarriersPass
           seenNonAtomicStore = true;
       }
 
-      // Recurse into scf.for bodies to handle write→read transitions across
-      // ops within a single loop iteration.
-      if (auto forOp = dyn_cast<scf::ForOp>(op))
-        insertBarriersInBlock(builder, forOp.getBody());
+      // Recurse into scf.for bodies ONLY when loop bounds are compile-time
+      // constants (uniform across all threads).
+      //
+      // Dynamic bounds (e.g. affine.min of a thread-id-derived value) mean
+      // different threads execute different iteration counts.  Placing a
+      // barrier inside such a loop — even a tail barrier before scf.yield —
+      // causes a deadlock because some threads exit earlier than others and
+      // never reach the barrier.  Treat the entire scf.for as an opaque
+      // unit: hasWorkgroupStores/Loads already recurse into it for
+      // write→read transition detection at the enclosing scope.
+      if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+        auto isConstIdx = [](Value v) -> bool {
+          if (auto cst = v.getDefiningOp<arith::ConstantOp>())
+            return isa<IntegerAttr>(cst.getValue());
+          if (v.getDefiningOp<arith::ConstantIndexOp>())
+            return true;
+          return false;
+        };
+        bool uniformBounds = isConstIdx(forOp.getLowerBound()) &&
+                             isConstIdx(forOp.getUpperBound()) &&
+                             isConstIdx(forOp.getStep());
+        if (uniformBounds)
+          insertBarriersInBlock(builder, forOp.getBody());
+      }
     }
 
     // Tail barrier: protect the next loop iteration from reading shared memory

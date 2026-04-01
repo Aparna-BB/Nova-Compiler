@@ -86,7 +86,9 @@ add_mlir_library(NovaLLVMGPUTransforms
   MLIRMemRefTransforms
   MLIRAffineTransforms
   MLIRArithTransforms
+  MLIRUBDialect
   MLIRTosaDialect
+  CompilerTransforms
   MLIROpenMPDialect
   MLIRAnalysis
   MLIRTensorTransforms

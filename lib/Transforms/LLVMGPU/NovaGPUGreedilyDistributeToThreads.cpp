@@ -48,6 +48,78 @@ bool isThreadOrWarpMapped(scf::ForallOp forall) {
   return false;
 }
 
+/// Returns true if `forall` has block GPU mapping attributes.
+static bool isBlockMapped(scf::ForallOp forall) {
+  auto mapping = forall.getMappingAttr();
+  if (!mapping)
+    return false;
+  for (Attribute attr : mapping.getValue()) {
+    if (isa<gpu::GPUBlockMappingAttr>(attr))
+      return true;
+  }
+  return false;
+}
+
+/// Computes the total trip count of a forall op.
+/// Handles both "in (N)" shorthand and "(lb) to (ub) step (s)" forms.
+/// Returns 0 if any bound is dynamic or step is zero.
+static int64_t computeForallTripCount(scf::ForallOp forall) {
+  auto lbs = forall.getStaticLowerBound();
+  auto ubs = forall.getStaticUpperBound();
+  auto steps = forall.getStaticStep();
+  if (ubs.empty())
+    return 0;
+  int64_t count = 1;
+  if (lbs.empty() && steps.empty()) {
+    // Shorthand "in (N0, N1)" form: trip count = product of ubs.
+    for (int64_t ub : ubs) {
+      if (ub == ShapedType::kDynamic)
+        return 0;
+      count *= ub;
+    }
+  } else {
+    if (lbs.size() != ubs.size() || lbs.size() != steps.size())
+      return 0;
+    for (size_t i = 0; i < lbs.size(); ++i) {
+      if (steps[i] <= 0 || lbs[i] == ShapedType::kDynamic ||
+          ubs[i] == ShapedType::kDynamic)
+        return 0;
+      count *= (ubs[i] - lbs[i]) / steps[i];
+    }
+  }
+  return count;
+}
+
+/// Infers the actual GPU kernel thread count for the kernel containing `op`.
+///
+/// Walks up to the nearest block-mapped scf.forall (kernel boundary), then
+/// walks ALL ops within it looking for thread-mapped foralls. Returns the
+/// minimum non-trivial trip count found, or 0 if none found.
+static int64_t inferKernelThreadCount(Operation *op) {
+  Operation *blockForall = nullptr;
+  for (Operation *parent = op->getParentOp(); parent;
+       parent = parent->getParentOp()) {
+    if (auto forall = dyn_cast<scf::ForallOp>(parent)) {
+      if (isBlockMapped(forall)) {
+        blockForall = parent;
+        break;
+      }
+    }
+  }
+  if (!blockForall)
+    return 0;
+
+  int64_t minCount = 0;
+  blockForall->walk([&](scf::ForallOp forall) {
+    if (!isThreadOrWarpMapped(forall))
+      return;
+    int64_t count = computeForallTripCount(forall);
+    if (count > 1 && (minCount == 0 || count < minCount))
+      minCount = count;
+  });
+  return minCount;
+}
+
 /// Tile `tilingInterfaceOp` into a thread-mapped scf.forall using derived
 /// thread tile sizes.  Greedily fuses all producers.  If tiling fails,
 /// returns silently (best-effort — later verification catches failures).
@@ -100,7 +172,17 @@ void tileToThreads(RewriterBase &rewriter,
   for (int64_t r : parallelRanges)
     flatTrips *= r;
 
-  for (int64_t target = kDefaultTargetThreads; target >= 32;
+  // Infer the actual kernel thread count from sibling thread-mapped foralls.
+  // This ensures fills get tiled to match the TC kernel's thread count (e.g.
+  // 128 for M=129), so all C elements are initialized by exactly the right
+  // number of threads. Fills are excluded from GenericVectorization, so tile
+  // (16,4) → scalar loops (safe); no vector<64xf32> is ever generated.
+  int64_t inferredThreadCount =
+      inferKernelThreadCount(tilingInterfaceOp.getOperation());
+  int64_t startTarget =
+      (inferredThreadCount >= 32) ? inferredThreadCount : kDefaultTargetThreads;
+
+  for (int64_t target = startTarget; target >= 32;
        target /= 2) {
     parallelTiles =
         nova::deriveThreadTileSizes(parallelRanges, target, elemBits);
@@ -158,8 +240,12 @@ void tileToThreads(RewriterBase &rewriter,
       [&](tensor::ExtractSliceOp candidateSliceOp, OpResult originalProducer,
           bool isDestinationOperand)
       -> std::optional<scf::SCFTileAndFuseOptions::ControlFnResult> {
-    return scf::SCFTileAndFuseOptions::ControlFnResult{
-        /*yieldProducerReplacement=*/false};
+    // Do not fuse producers — just tile the consumer.
+    // Fusing bufferization.alloc_tensor can trigger infinite rewriting loops
+    // in the greedy pattern driver when the producer is also referenced by
+    // the forall's shared_outs init value (particularly for larger tile sizes
+    // like (16, 4) that arise when matching a 128-thread TC kernel).
+    return std::nullopt;
   };
   tileAndFuseOptions.setFusionControlFn(controlFn);
 

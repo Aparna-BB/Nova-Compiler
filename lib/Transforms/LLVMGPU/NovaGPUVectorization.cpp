@@ -156,7 +156,36 @@ struct NovaGPUGenericVectorizationPass
     IRRewriter rewriter(context);
     
     // 1. Vectorize Linalg operations and replace them with the results.
+    //    Skip fill-like ops to avoid vector<NxMxf32> when the fill tile is large.
+    //    NVPTX can't lower vectors wider than 128 bits → llvm.mlir.poison →
+    //    all __shared__ memory demoted → GPU kernel hangs.
+    //
+    //    Detection: a fill-like generic body yields only values captured from
+    //    the outer scope (no block argument is used by any op in the body).
+    //    Contractions and elementwise ops always use at least one block arg.
     funcOp.walk([&](linalg::LinalgOp linalgOp) {
+      // Explicit linalg.fill: always skip vectorization.
+      if (isa<linalg::FillOp>(linalgOp.getOperation()))
+        return;
+
+      // Generalized fill (linalg.generic with no ins or yield-from-constant):
+      // skip if no block argument appears as an operand in the body.
+      if (auto genericOp = dyn_cast<linalg::GenericOp>(linalgOp.getOperation())) {
+        bool usesBlockArg = false;
+        for (Operation &innerOp : genericOp.getRegion().front()) {
+          for (Value operand : innerOp.getOperands()) {
+            if (isa<BlockArgument>(operand)) {
+              usesBlockArg = true;
+              break;
+            }
+          }
+          if (usesBlockArg)
+            break;
+        }
+        if (!usesBlockArg)
+          return; // fill-like: body is a constant write, not a computation
+      }
+
       rewriter.setInsertionPoint(linalgOp);
       auto result = linalg::vectorize(rewriter, linalgOp);
       if (succeeded(result)) {
