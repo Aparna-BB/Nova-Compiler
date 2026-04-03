@@ -22,6 +22,11 @@
 #include "mlir/Dialect/Linalg/Passes.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Transforms/Passes.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
+#include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
+#include "mlir/Dialect/Vector/Transforms/VectorDistribution.h"
+#include "mlir/Dialect/Vector/Transforms/VectorTransforms.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Vector/Transforms/Passes.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -50,19 +55,18 @@
 #include "mlir/Conversion/MemRefToLLVM/MemRefToLLVM.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVM.h"
 #include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVMPass.h"
+// VectorToSCF is used for HOST-SIDE scalarization only (rank-0 target).
+// Do NOT use it inside gpu.module — it explodes vector transfers into
+// scf.for loops, creating massive IR and slow compile times.
 #include "mlir/Conversion/VectorToSCF/VectorToSCF.h"
+// VectorToGPU: converts vector.transfer ops to gpu.load/gpu.store with
+// thread-level indexing.  Much faster to compile than the VectorToSCF path.
+#include "mlir/Conversion/VectorToGPU/VectorToGPU.h"
 #include "mlir/Conversion/UBToLLVM/UBToLLVM.h"
 #include "mlir/Conversion/ReconcileUnrealizedCasts/ReconcileUnrealizedCasts.h"
-#include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVMPass.h"
-#include "mlir/Dialect/SCF/Transforms/Passes.h"
-#include "mlir/Conversion/VectorToLLVM/ConvertVectorToLLVMPass.h"
 #include "mlir/Dialect/SCF/Transforms/Passes.h"
 #include "mlir/Target/LLVMIR/Dialect/GPU/GPUToLLVMIRTranslation.h"
 #include "Compiler/Transforms/FixGpuLaunch.h"
-
-#include "Compiler/Transforms/LLVMGPU/LoopSplit.h"
-#include "Compiler/Transforms/LLVMGPU/NovaScfLoopUnroll.h"
-#include "Compiler/Transforms/LLVMGPU/NovaScfLoopVectorize.h"
 
 #include "Compiler/Transforms/LLVMGPU/LoopSplit.h"
 #include "Compiler/Transforms/LLVMGPU/NovaScfLoopUnroll.h"
@@ -134,13 +138,30 @@ namespace mlir::nova
 
   /// Path B: Tensor Core (MMA Vectorization)
   void addNovaGPUTensorCoreVectorizationPasses(OpPassManager &pm) {
-    // 1. Pack subgroup-level tiles into hardware MMA shapes (e.g. 16×16×16).
-    //    Reads mma_kind from lowering_config to determine inner tile sizes.
-    //    This is a prerequisite for UnrollToIntrinsics: the unroll pass only
-    //    fires once the inner contraction loop has the exact native MMA shape.
-    pm.addNestedPass<func::FuncOp>(createNovaGPUPackToIntrinsicsPass());
+    // DEBUG: dump IR before vectorization to diagnose any mismatches.
+    struct PreVectDumpPass
+        : public PassWrapper<PreVectDumpPass, OperationPass<mlir::ModuleOp>> {
+      MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PreVectDumpPass)
+      void runOnOperation() override {
+        std::error_code ec;
+        llvm::raw_fd_ostream dest("pre_vect_ir.mlir", ec,
+                                  llvm::sys::fs::OpenFlags(0));
+        if (!ec) { getOperation().print(dest); dest.flush(); }
+      }
+      StringRef getArgument() const override { return "nova-pre-vect-dump"; }
+    };
+    pm.addPass(std::make_unique<PreVectDumpPass>());
 
-    // 2. Vectorize packed linalg ops to vector dialect (SIMD).
+    // 1. Vectorize named contraction ops (linalg.matmul) directly to
+    //    vector.contract via tryVectorizeAsContraction.  PackToIntrinsics is
+    //    intentionally skipped: packing converts the rank-2 matmul to rank-6,
+    //    which tryVectorizeAsContraction cannot handle (rank-2 guard), causing
+    //    linalg::vectorize to emit arith.mulf + vector.multi_reduction instead
+    //    of vector.contract.  Without vector.contract, PrepareVectorToGPU
+    //    (post-outlining) cannot reach the TF32 WMMA path.  Skipping packing
+    //    keeps the rank-2 named op alive so tryVectorizeAsContraction emits the
+    //    correct vector.contract, which UnrollToIntrinsics then unrolls to the
+    //    native MMA shape ({16,16,8} for WMMA_TF32_16x16x8).
     pm.addNestedPass<func::FuncOp>(createNovaGPUGenericVectorizationPass());
 
     // 3. Unroll vector.contract to the native MMA shape from lowering_config
@@ -330,13 +351,17 @@ namespace mlir::nova
         createNovaGPULowerBarrierRegionPass());
 
     // -------------------------------------------------------------------------
-    // Step 7.75: Post-tiling Linalg cleanup — runs AFTER all tiling/fusion
-    // walks are complete and BEFORE bufferization (still tensor form).
+    // Step 7.75: Post-tiling elementwise fusion only (BEFORE vectorization).
     //
-    //  GeneralizeNamedOps:    linalg.matmul → linalg.generic for uniform
-    //                         bufferization and vectorization treatment.
-    //  ElementwiseOpFusion:   fuses any elementwise ops not consumed as
-    //                         epilogues during workgroup tiling.
+    // NOTE: GeneralizeNamedOps is intentionally NOT run here for sm_80+.
+    // linalg::vectorize on linalg.generic (matmul body) creates vector.multi_reduction
+    // instead of vector.contract. Only named contraction ops (linalg.matmul etc.)
+    // vectorize to vector.contract, which is required for the TF32 MMA path
+    // (PrepareVectorToGPU needs vector.contract to emit gpu.subgroup_mma_compute).
+    // Generalization is done AFTER vectorization in the sm_80+ path.
+    //
+    // ElementwiseOpFusion: fuses any elementwise epilogue ops with the matmul
+    // output before vectorization.
     //
     // IMPORTANT: A second FoldUnitExtentDims was here but was removed.
     // It breaks batch matmul (3D+) by folding unit dims inside scf.if
@@ -344,10 +369,17 @@ namespace mlir::nova
     // static-padded and dynamic-sliced branches.  The pre-tiling
     // FoldUnitExtentDims (Step -0.5) handles the critical softmax case.
     // -------------------------------------------------------------------------
-    pm.addPass(createLinalgGeneralizeNamedOpsPass());
-    pm.addPass(createLinalgElementwiseOpFusionPass());
-    pm.addPass(createCanonicalizerPass());
-    pm.addPass(createCSEPass());
+    if (arch.starts_with("sm_") && arch.substr(3).compare("80") >= 0) {
+      // For MMA path: skip generalization so named ops vectorize to vector.contract.
+      pm.addPass(createLinalgElementwiseOpFusionPass());
+      pm.addPass(createCanonicalizerPass());
+      pm.addPass(createCSEPass());
+    } else {
+      pm.addPass(createLinalgGeneralizeNamedOpsPass());
+      pm.addPass(createLinalgElementwiseOpFusionPass());
+      pm.addPass(createCanonicalizerPass());
+      pm.addPass(createCSEPass());
+    }
 
     // -------------------------------------------------------------------------
     // Step 7.8: Vectorization (Dual-Path)
@@ -357,9 +389,34 @@ namespace mlir::nova
     // -------------------------------------------------------------------------
     if (arch.starts_with("sm_") && arch.substr(3).compare("80") >= 0) {
       addNovaGPUTensorCoreVectorizationPasses(pm);
+      // Generalize named ops AFTER vectorization (named matmul already replaced by
+      // vector ops; this cleans up any remaining named linalg ops for bufferization).
+      pm.addPass(createLinalgGeneralizeNamedOpsPass());
+      pm.addPass(createCanonicalizerPass());
+      pm.addPass(createCSEPass());
     } else {
       addNovaGPUVectorizationPasses(pm);
     }
+
+    // -------------------------------------------------------------------------
+    // Step 7.9: Lower linalg.pack / linalg.unpack to bufferizable tensor ops.
+    //
+    // linalg.pack and linalg.unpack do NOT implement BufferizableOpInterface
+    // in MLIR 21. NovaGPUPackToIntrinsicsPass (Step 1 of the MMA path) creates
+    // linalg.pack ops on tensors; these survive the vectorization passes as
+    // tensor-level ops. OneShotBufferize (Step 8) fails with "op was not
+    // bufferized" when it encounters them.
+    //
+    // Fix: lower them here to standard tensor dialect ops
+    // (tensor.pad, tensor.expand_shape, linalg.transpose, tensor.extract_slice)
+    // that all implement BufferizableOpInterface.
+    //
+    // Must run AFTER all vectorization passes (so the packed linalg.generic
+    // has already been converted to vector.contract) and BEFORE bufferization.
+    // -------------------------------------------------------------------------
+    pm.addNestedPass<func::FuncOp>(createNovaGPULowerPackOpsPass());
+    pm.addPass(createCanonicalizerPass());
+    pm.addPass(createCSEPass());
 
     // -------------------------------------------------------------------------
     // Step 8: GPU-aware bufferization (tensor → memref)
@@ -570,49 +627,466 @@ namespace mlir::nova
       gpuPm.addPass(memref::createExpandStridedMetadataPass());
       gpuPm.addPass(createNovaGPULowerMemorySpacePass());
 
-      // Kernel lowering order:
-      //   1. Vector → SCF  (multi-dim transfer_read/write → scf.for + affine.apply;
-      //      MUST run while all types are still in index/memref form so that the
-      //      affine.apply ops it generates can be lowered cleanly in step 2)
-      //   2. LowerAffine   (lower affine.apply from VectorToSCF to arith.addi/muli;
-      //      MUST run BEFORE ConvertIndexToLLVM — once index→i64 has run, the
-      //      affine.apply operands become unrealized_conversion_cast(i64→index) and
-      //      createReconcileUnrealizedCastsPass cannot fold through the arithmetic,
-      //      leaving "builtin.unrealized_conversion_cast" in llvm.func and causing
-      //      LLVM Translation failure)
-      //   3. SCF → CF      (scf.for/if → cf.br before LLVM sees them)
-      //   4. Index → LLVM  (index → i64; introduces unrealized_conversion_cast)
-      //   5. Arith → LLVM
-      //   6. ExpandStridedMetadata (2nd pass: catches new memrefs from arith
-      //      lowering; may introduce more affine.apply for offset arithmetic)
-      //   7. LowerAffine   (second sweep: lower any affine.apply from step 6)
-      //   8. Index → LLVM  (convert index results produced by step 7)
-      //   9. Vector → LLVM (simple 1D loads/stores left after VectorToSCF)
-      //  10. ReconcileUnrealizedCasts
-      //  11. GpuOps → NVVM
-      //  12. Math / UB → LLVM
-      //  13. ReconcileUnrealizedCasts (second sweep: from NVVM lowering)
-      //  14. PromoteGlobalsToShared
-      gpuPm.addPass(mlir::createConvertVectorToSCFPass());
+      // -----------------------------------------------------------------------
+      // Kernel vector lowering order (GPU dialect path — avoids VectorToSCF
+      // loop explosion):
+      //
+      //  *** WHY NOT VectorToSCF inside gpu.module ***
+      //  The old path used createConvertVectorToSCFPass() here, which converted
+      //  every vector.transfer_read/write into an scf.for loop over the vector
+      //  width. For VF=16 this means 16-iteration loops per access, which the
+      //  NovaScfLoopVectorize re-vectorized from — creating a circular and
+      //  massively redundant loop nesting.  The result was 37k+ line IR and
+      //  compile times >> 30s per kernel.
+      //
+      //  *** NEW PATH ***
+      //  Step 1a. PrepareVectorToMMA patterns (Tensor Core path only):
+      //           Canonicalize vector.contract/transfer into a form compatible
+      //           with nvvm.mma.sync so Step 1b fires on as many ops as possible.
+      //  Step 1b. convertVectorToNVVMCompatibleMMASync (Tensor Core path) OR
+      //           createConvertVectorToGPUPass (CUDA core path):
+      //           Converts vector.transfer ops directly to gpu.load/gpu.store
+      //           with thread-id-indexed accesses. No loops are created.
+      //           Residual 1-D vectors (from NovaScfLoopVectorize) are lowered
+      //           straight to VectorToLLVM in step 7.
+      //  Step 2.  LowerAffine: lowers affine.apply remnants from expand-strided.
+      //  Step 3.  SCF → CF   : scf.if/for from predication → cf.br.
+      //  Step 4.  Index → LLVM.
+      //  Step 5.  Arith → LLVM.
+      //  Step 6.  ExpandStridedMetadata (2nd pass) + LowerAffine + Index→LLVM.
+      //  Step 7.  Vector → LLVM: handles any surviving 1-D vector ops
+      //           (e.g. vector.load/vector.store from NovaScfLoopVectorize).
+      //  Step 8.  ReconcileUnrealizedCasts.
+      //  Step 9.  GpuOps → NVVM.
+      //  Step 10. Math / UB → LLVM.
+      //  Step 11. ReconcileUnrealizedCasts (second sweep: from NVVM lowering).
+      // -----------------------------------------------------------------------
+
+      // Step 1a: Prepare vector ops for GPU/MMA lowering.
+      // For both paths: canonicalize transfer ops so VectorToGPU can match them.
+      gpuPm.addNestedPass<gpu::GPUFuncOp>([&]() -> std::unique_ptr<Pass> {
+        struct PrepareVectorToGPUPass
+            : public PassWrapper<PrepareVectorToGPUPass,
+                                 OperationPass<gpu::GPUFuncOp>> {
+          MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(PrepareVectorToGPUPass)
+          void runOnOperation() override {
+            auto funcOp = getOperation();
+            MLIRContext *ctx = &getContext();
+            RewritePatternSet patterns(ctx);
+
+            // populatePrepareVectorToMMAPatterns converts ALL 2-D
+            // vector.transfer_read/write to gpu.subgroup_mma_* ops, even for
+            // non-matmul kernels with small tiles like vector<1x2xf32>.  Those
+            // non-standard shapes are not valid WMMA fragments, so
+            // ConvertGpuOpsToNVVM can't lower them and errors with
+            // "explicitly marked illegal".  Only apply the MMA-preparation
+            // patterns when the function actually contains a vector.contract
+            // (which only matmul-style kernels have).
+            bool hasContract = false;
+            funcOp.walk([&](vector::ContractionOp) {
+              hasContract = true;
+              return WalkResult::interrupt();
+            });
+            if (hasContract)
+              populatePrepareVectorToMMAPatterns(patterns, /*useNvGpu=*/false);
+
+            // Always lower high-rank transfers to rank-1 so VectorToSCF /
+            // VectorToLLVM can handle them in later steps.
+            vector::populateVectorTransferLoweringPatterns(patterns,
+                                                          /*maxTransferRank=*/1);
+            if (failed(applyPatternsAndFoldGreedily(funcOp, std::move(patterns))))
+              signalPassFailure();
+          }
+          StringRef getArgument() const override {
+            return "nova-prepare-vector-to-mma";
+          }
+        };
+        return std::make_unique<PrepareVectorToGPUPass>();
+      }());
+
+      // Step 1a.5: Inline constant-valued kernel arguments.
+      //
+      // GpuKernelOutliningPass passes every value used inside gpu.launch as a
+      // kernel argument — including arith.constant ops (e.g. tile-size index
+      // constants like 4, 8, 16).  ConvertVectorToGPU pattern-matches the
+      // chain  gpu.thread_id → arith.divui/remui → vector access  to compute
+      // thread layouts. When the divisor is a function argument (not a
+      // compile-time constant), the pattern cannot compute the layout and
+      // reports "unhandled vector to mma type: arith.divui".
+      //
+      // This pass walks every gpu.func kernel in the gpu.module, finds all
+      // gpu.launch_func callers in the parent module, and for each kernel arg
+      // that is ALWAYS passed the same arith.constant value at every call site,
+      // replaces the arg with an inline arith.constant inside the kernel body
+      // and removes it from the function signature and all call sites.
+      gpuPm.addNestedPass<gpu::GPUFuncOp>([&]() -> std::unique_ptr<Pass> {
+        struct InlineConstantKernelArgsPass
+            : public PassWrapper<InlineConstantKernelArgsPass,
+                                 OperationPass<gpu::GPUFuncOp>> {
+          MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(
+              InlineConstantKernelArgsPass)
+
+          void runOnOperation() override {
+            gpu::GPUFuncOp funcOp = getOperation();
+            if (!funcOp.isKernel())
+              return;
+
+            // The parent chain is: gpu.func → gpu.module → parent module.
+            auto gpuMod = dyn_cast<gpu::GPUModuleOp>(funcOp->getParentOp());
+            if (!gpuMod)
+              return;
+            auto parentMod = dyn_cast<ModuleOp>(gpuMod->getParentOp());
+            if (!parentMod)
+              return;
+
+            // Collect all gpu.launch_func callers targeting this kernel.
+            SmallVector<gpu::LaunchFuncOp> callers;
+            parentMod.walk([&](gpu::LaunchFuncOp launch) {
+              // The kernel symbol is module::func.
+              if (launch.getKernelModuleName().getValue() == gpuMod.getName() &&
+                  launch.getKernelName().getValue() == funcOp.getName())
+                callers.push_back(launch);
+            });
+            if (callers.empty())
+              return;
+
+            unsigned numArgs = funcOp.getNumArguments();
+            OpBuilder builder(&getContext());
+            Block &entry = funcOp.getBody().front();
+
+            // Collect which args to inline: those where all callers pass the
+            // same integer constant.
+            SmallVector<std::pair<unsigned, int64_t>> toInline;
+            for (unsigned i = 0; i < numArgs; ++i) {
+              BlockArgument arg = funcOp.getArgument(i);
+              if (!arg.getType().isIndex() &&
+                  !arg.getType().isSignlessInteger(64) &&
+                  !arg.getType().isSignlessInteger(32))
+                continue;
+
+              int64_t cv = std::numeric_limits<int64_t>::min();
+              bool ok = true;
+              for (gpu::LaunchFuncOp caller : callers) {
+                Value karg = caller.getKernelOperands()[i];
+                IntegerAttr attr;
+                if (!matchPattern(karg, m_Constant(&attr))) {
+                  ok = false;
+                  break;
+                }
+                int64_t v = attr.getInt();
+                if (cv == std::numeric_limits<int64_t>::min())
+                  cv = v;
+                else if (cv != v) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok && cv != std::numeric_limits<int64_t>::min())
+                toInline.emplace_back(i, cv);
+            }
+
+            if (toInline.empty())
+              return;
+
+            // Replace arg uses with inline constants.
+            builder.setInsertionPointToStart(&entry);
+            for (auto [idx, cv] : toInline) {
+              BlockArgument arg = funcOp.getArgument(idx);
+              Value inlined;
+              if (arg.getType().isIndex())
+                inlined = builder.create<arith::ConstantIndexOp>(
+                    funcOp.getLoc(), cv);
+              else
+                inlined = builder.create<arith::ConstantIntOp>(
+                    funcOp.getLoc(), arg.getType(), cv);
+              arg.replaceAllUsesWith(inlined);
+            }
+
+            // Erase the args from the signature and all call sites.
+            // Process in reverse order to preserve index validity.
+            BitVector toErase(numArgs, false);
+            for (auto [idx, cv] : toInline)
+              toErase.set(idx);
+
+            funcOp.eraseArguments(toErase);
+            for (gpu::LaunchFuncOp caller : callers) {
+              SmallVector<Value> newKernelOps;
+              auto kernelOps = caller.getKernelOperands();
+              for (unsigned i = 0; i < numArgs; ++i)
+                if (!toErase.test(i))
+                  newKernelOps.push_back(kernelOps[i]);
+              // MutableOperandRange::assign replaces the kernel operands and
+              // updates the operand_segment_sizes attribute automatically.
+              caller.getKernelOperandsMutable().assign(newKernelOps);
+            }
+          }
+
+          StringRef getArgument() const override {
+            return "nova-inline-constant-kernel-args";
+          }
+        };
+        return std::make_unique<InlineConstantKernelArgsPass>();
+      }());
+
+      // Step 1b: Convert vector transfers to GPU dialect ops (gpu.load/store)
+      // instead of scf.for loops. This is the key change that eliminates the
+      // compile-time explosion.
+      //
+      // createConvertVectorToGPUPass(useNvGpu=true) attempts to lower
+      // vector.contract to nvvm.mma.sync for Tensor Core operations on sm_80+.
+      // Ops that cannot be matched (e.g. elementwise) are left as-is and
+      // handled by VectorToLLVM in step 7.
+      gpuPm.addPass(createConvertVectorToGPUPass(/*useNvGpu=*/false));
+      gpuPm.addPass(createCanonicalizerPass());
+      gpuPm.addPass(createCSEPass());
+
+      // Step 1c: Fallback for gpu.subgroup_mma_* ops that ConvertVectorToGPU
+      // could not lower (non-WMMA shapes, elementwise-only chains with no
+      // gpu.subgroup_mma_compute).  PrepareVectorToMMAPatterns converts ALL 2-D
+      // vector.transfer_read/write to MMA ops, including small tiles like
+      // vector<1x2xf32> from SCE normalization.  ConvertVectorToGPU only matches
+      // the load→compute→store chain; orphaned elementwise patterns remain.
+      // This pass converts them back to plain vector/arith ops so the rest of
+      // the pipeline can lower them normally.
+      gpuPm.addNestedPass<gpu::GPUFuncOp>([&]() -> std::unique_ptr<Pass> {
+        struct FallbackMmaToVectorPass
+            : public PassWrapper<FallbackMmaToVectorPass,
+                                 OperationPass<gpu::GPUFuncOp>> {
+          MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(FallbackMmaToVectorPass)
+
+          // Returns the vector type corresponding to an MMA matrix type.
+          static VectorType toVecType(gpu::MMAMatrixType mmaT) {
+            return VectorType::get(mmaT.getShape(), mmaT.getElementType());
+          }
+
+          void runOnOperation() override {
+            gpu::GPUFuncOp funcOp = getOperation();
+            MLIRContext *ctx = &getContext();
+            IRRewriter rewriter(ctx);
+
+            // Pass 1: Convert all remaining mma_load → vector.transfer_read.
+            //
+            // After ConvertVectorToGPUPass:
+            //   - Standard WMMA shapes (e.g. K=16,8): the ENTIRE chain
+            //     (load+compute+store) is replaced by NVVM intrinsics — no
+            //     SubgroupMma* ops remain for those paths.
+            //   - Non-WMMA shapes (e.g. K=7): ConvertVectorToGPU cannot
+            //     match the chain → ALL three ops (load, compute, store)
+            //     survive and need fallback conversion here.
+            //
+            // Therefore any remaining SubgroupMmaLoadMatrixOp belongs to an
+            // un-lowered chain and must be converted — there is nothing to
+            // "protect".
+            DenseMap<Value, Value> mmaToVec;
+            SmallVector<gpu::SubgroupMmaLoadMatrixOp> loads;
+            funcOp.walk([&](gpu::SubgroupMmaLoadMatrixOp op) {
+              loads.push_back(op);
+            });
+            for (auto load : loads) {
+              rewriter.setInsertionPoint(load);
+              auto mmaT = cast<gpu::MMAMatrixType>(load.getType());
+              auto vecTy = toVecType(mmaT);
+              auto srcMemref = load.getSrcMemref();
+              auto srcMemrefTy = cast<MemRefType>(srcMemref.getType());
+              SmallVector<Value> indices(load.getIndices());
+              Location loc = load.getLoc();
+              Value vec;
+
+              if (srcMemrefTy.getRank() < (int64_t)vecTy.getRank()) {
+                // Rank-deficient load (broadcast): load scalar → splat.
+                // The source memref has fewer dimensions than the MMA matrix —
+                // the extra dimensions are broadcast. Use a scalar load + splat.
+                if (srcMemrefTy.getRank() == 0) {
+                  Value scalar = rewriter.create<memref::LoadOp>(loc, srcMemref, ValueRange{});
+                  vec = rewriter.create<vector::SplatOp>(loc, vecTy, scalar);
+                } else {
+                  // Load into a flat scalar by narrowing to the first element.
+                  Value scalar = rewriter.create<memref::LoadOp>(loc, srcMemref, indices);
+                  vec = rewriter.create<vector::SplatOp>(loc, vecTy, scalar);
+                }
+              } else {
+                // Same-rank load: use vector.transfer_read with identity map.
+                int rank = vecTy.getRank();
+                auto identMap = AffineMap::getMinorIdentityMap(rank, rank, ctx);
+                Value pad = rewriter.create<arith::ConstantOp>(
+                    loc, rewriter.getZeroAttr(vecTy.getElementType()));
+                SmallVector<bool> inBoundsVec(rank, true);
+                vec = vector::TransferReadOp::create(
+                    rewriter, loc, vecTy, srcMemref, ValueRange(indices),
+                    std::optional<Value>{pad}, identMap,
+                    ArrayRef<bool>(inBoundsVec));
+              }
+              mmaToVec[load.getResult()] = vec;
+            }
+
+            // Pass 2: Replace elementwise ops using the mmaToVec mapping.
+            SmallVector<gpu::SubgroupMmaElementwiseOp> elems;
+            funcOp.walk([&](gpu::SubgroupMmaElementwiseOp op) {
+              elems.push_back(op);
+            });
+            for (auto elem : elems) {
+              // All args must already be in the mapping (from prior loads/elems).
+              SmallVector<Value> vecArgs;
+              bool allMapped = true;
+              for (Value arg : elem.getArgs()) {
+                auto it = mmaToVec.find(arg);
+                if (it == mmaToVec.end()) { allMapped = false; break; }
+                vecArgs.push_back(it->second);
+              }
+              if (!allMapped) continue;
+
+              rewriter.setInsertionPoint(elem);
+              auto mmaT = cast<gpu::MMAMatrixType>(elem.getType());
+              auto vecTy = toVecType(mmaT);
+              Location loc = elem.getLoc();
+              Value result;
+              using Op = gpu::MMAElementwiseOp;
+              switch (elem.getOpType()) {
+                case Op::ADDF: result = rewriter.create<arith::AddFOp>(loc, vecTy, vecArgs); break;
+                case Op::SUBF: result = rewriter.create<arith::SubFOp>(loc, vecTy, vecArgs); break;
+                case Op::MULF: result = rewriter.create<arith::MulFOp>(loc, vecTy, vecArgs); break;
+                case Op::DIVF: result = rewriter.create<arith::DivFOp>(loc, vecTy, vecArgs); break;
+                case Op::MAXF: result = rewriter.create<arith::MaximumFOp>(loc, vecTy, vecArgs); break;
+                case Op::MINF: result = rewriter.create<arith::MinimumFOp>(loc, vecTy, vecArgs); break;
+                default:
+                  // Unknown elementwise — leave in place.
+                  continue;
+              }
+              mmaToVec[elem.getResult()] = result;
+            }
+
+            // Pass 2b: Convert remaining SubgroupMmaComputeOp → vector.contract.
+            // These are un-lowered matmul ops from non-WMMA shapes (e.g. K=7).
+            // Build a standard 2-D matmul vector.contract: C[i,j]+=A[i,k]*B[k,j].
+            SmallVector<gpu::SubgroupMmaComputeOp> computes;
+            funcOp.walk([&](gpu::SubgroupMmaComputeOp op) {
+              computes.push_back(op);
+            });
+            for (auto compute : computes) {
+              auto operands = compute->getOperands();
+              if (operands.size() < 3) continue;
+              auto itA = mmaToVec.find(operands[0]);
+              auto itB = mmaToVec.find(operands[1]);
+              auto itC = mmaToVec.find(operands[2]);
+              if (itA == mmaToVec.end() || itB == mmaToVec.end() ||
+                  itC == mmaToVec.end())
+                continue;
+              Value vecA = itA->second; // vector<MxK>
+              Value vecB = itB->second; // vector<KxN>
+              Value vecC = itC->second; // vector<MxN>
+              // Matmul affine maps: (d0,d1,d2)->(d0,d2), (d2,d1), (d0,d1)
+              SmallVector<AffineMap> maps = {
+                AffineMap::get(3,0,{getAffineDimExpr(0,ctx),getAffineDimExpr(2,ctx)},ctx),
+                AffineMap::get(3,0,{getAffineDimExpr(2,ctx),getAffineDimExpr(1,ctx)},ctx),
+                AffineMap::get(3,0,{getAffineDimExpr(0,ctx),getAffineDimExpr(1,ctx)},ctx)
+              };
+              SmallVector<Attribute> iterAttrs = {
+                vector::IteratorTypeAttr::get(ctx, vector::IteratorType::parallel),
+                vector::IteratorTypeAttr::get(ctx, vector::IteratorType::parallel),
+                vector::IteratorTypeAttr::get(ctx, vector::IteratorType::reduction)
+              };
+              rewriter.setInsertionPoint(compute);
+              auto contract = rewriter.create<vector::ContractionOp>(
+                  compute.getLoc(), vecA, vecB, vecC,
+                  rewriter.getAffineMapArrayAttr(maps),
+                  rewriter.getArrayAttr(iterAttrs));
+              mmaToVec[compute.getResult()] = contract.getResult();
+              // Do NOT erase here — the store op still uses compute.getResult().
+              // Pass 3 will erase the store, making compute use-empty for Pass 4.
+            }
+
+            // Pass 3: Replace stores → vector.transfer_write.
+            SmallVector<gpu::SubgroupMmaStoreMatrixOp> stores;
+            funcOp.walk([&](gpu::SubgroupMmaStoreMatrixOp op) {
+              stores.push_back(op);
+            });
+            for (auto store : stores) {
+              auto it = mmaToVec.find(store.getSrc());
+              if (it == mmaToVec.end()) continue;
+              Value vec = it->second;
+              auto vecTy = cast<VectorType>(vec.getType());
+              int rank = vecTy.getRank();
+              auto identMap = AffineMap::getMinorIdentityMap(rank, rank, ctx);
+              SmallVector<bool> inBoundsVec(rank, true);
+              SmallVector<Value> indices(store.getIndices());
+              rewriter.setInsertionPoint(store);
+              vector::TransferWriteOp::create(
+                  rewriter, store.getLoc(), vec, store.getDstMemref(),
+                  ValueRange(indices), identMap,
+                  ArrayRef<bool>(inBoundsVec));
+              rewriter.eraseOp(store);
+            }
+
+            // Pass 4: Erase remaining loads, elementwise, and compute ops (now dead).
+            for (auto &op : llvm::reverse(computes))
+              if (op->use_empty()) rewriter.eraseOp(op);
+            for (auto &op : llvm::reverse(elems))
+              if (op->use_empty()) rewriter.eraseOp(op);
+            for (auto &op : llvm::reverse(loads))
+              if (op->use_empty()) rewriter.eraseOp(op);
+          }
+
+          StringRef getArgument() const override {
+            return "nova-fallback-mma-to-vector";
+          }
+        };
+        return std::make_unique<FallbackMmaToVectorPass>();
+      }());
+
+      // Step 2: Lower affine.apply (from expand-strided-metadata).
       gpuPm.addNestedPass<gpu::GPUFuncOp>(createLowerAffinePass());
+
+      // Step 3: SCF → CF (predication scf.if from MapForallToGPU + any
+      // residual scf.for from non-matched vector ops).
       gpuPm.addPass(createSCFToControlFlowPass());
+
+      // Step 4: Index → LLVM.
       gpuPm.addPass(createConvertIndexToLLVMPass());
+
+      // Step 5: Arith → LLVM.
       gpuPm.addPass(createArithToLLVMConversionPass());
+
+      // Step 6: Second expand-strided + affine + index sweep.
       gpuPm.addPass(memref::createExpandStridedMetadataPass());
       gpuPm.addNestedPass<gpu::GPUFuncOp>(createLowerAffinePass());
       gpuPm.addPass(createConvertIndexToLLVMPass());
+
+      // Step 7a: Lower any remaining rank>1 vector transfers (e.g. MMA output
+      // stores: vector<8x8xf32> → memref after ConvertVectorToGPU emits an
+      // unrealized_cast from !llvm.array<8xvector<8xf32>>).  Target rank=1
+      // collapses the 2-D write to a scf.for of 1-D writes without the full
+      // unroll that causes compile-time explosion.
+      {
+        VectorTransferToSCFOptions scfOpts;
+        scfOpts.setTargetRank(1);
+        gpuPm.addNestedPass<gpu::GPUFuncOp>(
+            mlir::createConvertVectorToSCFPass(scfOpts));
+        gpuPm.addNestedPass<gpu::GPUFuncOp>(createLowerAffinePass());
+        gpuPm.addPass(createSCFToControlFlowPass());
+      }
+
+      // Step 7b: Remaining 1-D vector ops (from NovaScfLoopVectorize's
+      // vector.load/vector.store and any unmatched transfers) → LLVM.
+      // These are simple 1-D aligned loads/stores that LLVM/PTX can directly
+      // express as ld.global.v4.f32 / st.global.v4.f32 instructions.
       gpuPm.addPass(mlir::createConvertVectorToLLVMPass());
+
+      // Step 8: Reconcile after type conversions.
       gpuPm.addPass(createReconcileUnrealizedCastsPass());
 
+      // Step 9: gpu.* → NVVM intrinsics.
       ConvertGpuOpsToNVVMOpsOptions nvvmOpts;
       gpuPm.addPass(createConvertGpuOpsToNVVMOps(nvvmOpts));
+
+      // Step 10: Math / UB → LLVM.
       gpuPm.addPass(createConvertMathToLLVMPass());
       gpuPm.addPass(createUBToLLVMConversionPass());
+
+      // Step 11: Final reconcile (from NVVM lowering introducing new casts).
       gpuPm.addPass(createReconcileUnrealizedCastsPass());
+
+      // Safety net: any surviving vector ops after NVVM lowering.
       gpuPm.addPass(createConvertVectorToLLVMPass());
-      // Promote __global_memory__ globals from device global (AS 0) to
-      // shared memory (AS 3). Must run after full LLVM lowering.
-      // gpuPm.addPass(createNovaGPUPromoteGlobalsToSharedPass());
     }
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
@@ -722,6 +1196,7 @@ namespace mlir::nova
     registerNovaGPUVectorizeMemrefCopyPass();
     registerNovaGPUVectorDistributePass();
     registerNovaGPUUnrollToIntrinsicsPass();
+    registerNovaGPULowerPackOpsPass();
 
     // Register the full optimized pipeline as a named pipeline so it can be
     // invoked from mlir-opt with --nova-gpu-optimized-pipeline.

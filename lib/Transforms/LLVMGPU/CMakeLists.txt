@@ -106,7 +106,11 @@ add_mlir_library(NovaLLVMGPUTransforms
   MLIRLinalgTransformOps
   MLIRSCFToControlFlow
   MLIRAffineToStandard
-  
+  # VectorToGPU: converts vector.transfer ops to gpu.load/store (avoids
+  # VectorToSCF loop explosion inside gpu.module kernels).
+  MLIRVectorToGPU
+  MLIRNVGPUDialect
+  MLIRNVGPUUtils
   # IREE Dependencies (Using existing Nova linkage/vendored paths if available, otherwise adapting)
   # For now, assuming we implement simplified versions or link against IREE libraries if setup.
   # Given previous context, we likely reimplement simplified passes.

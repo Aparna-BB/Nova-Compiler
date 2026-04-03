@@ -232,6 +232,14 @@ void registerNovaGPUVectorizeMemrefCopyPass();
 std::unique_ptr<Pass> createNovaGPUUnrollToIntrinsicsPass();
 void registerNovaGPUUnrollToIntrinsicsPass();
 
+/// Lowers linalg.pack / linalg.unpack to standard tensor ops that implement
+/// BufferizableOpInterface (tensor.pad, tensor.expand_shape, linalg.transpose,
+/// tensor.extract_slice). linalg.pack/unpack have NO BufferizableOpInterface
+/// in MLIR 21, so they must be lowered BEFORE OneShotBufferize (Step 8).
+/// Must run AFTER all vectorization passes, BEFORE addNovaGPUBufferizePasses.
+std::unique_ptr<Pass> createNovaGPULowerPackOpsPass();
+void registerNovaGPULowerPackOpsPass();
+
 } // namespace nova
 } // namespace mlir
 

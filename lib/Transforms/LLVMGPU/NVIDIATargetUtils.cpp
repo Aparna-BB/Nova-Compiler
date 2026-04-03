@@ -71,6 +71,16 @@ static const NVMMAIntrinsicInfo kMmaSyncTf32_16x8x8 = {
     /*warpSize=*/32,
     /*lhsKind=*/kF32, /*rhsKind=*/kF32, /*accKind=*/kF32};
 
+// WMMA (Ampere+): 16×16×8, f32 inputs → TF32 truncation in HW → f32 accumulator.
+// Uses nvcuda::wmma::fragment<precision::tf32, m16n16k8> API.  This shape is
+// compatible with the useNvGpu=false (gpu.subgroup_mma_compute) lowering path
+// and produces the same TF32 precision as cuBLAS CUBLAS_COMPUTE_32F_FAST_TF32.
+static const NVMMAIntrinsicInfo kWmmaTf32_16x16x8 = {
+    NVMMAIntrinsicValues::WMMA_TF32_16x16x8,
+    /*mSize=*/16, /*nSize=*/16, /*kSize=*/8,
+    /*warpSize=*/32,
+    /*lhsKind=*/kF32, /*rhsKind=*/kF32, /*accKind=*/kF32};
+
 //===----------------------------------------------------------------------===//
 // SM architecture capability table
 //
@@ -114,7 +124,7 @@ NVIDIATargetInfo getNVIDIATargetInfo(llvm::StringRef smArch) {
     info.archName = "sm_90";
     info.smCount  = 132; // H100 SXM has 132 SMs
     info.maxWorkgroupMemBytes = 228 * 1024;
-    info.mmaIntrinsics = {kMmaSyncTf32_16x8x8,
+    info.mmaIntrinsics = {kWmmaTf32_16x16x8, kMmaSyncTf32_16x8x8,
                           kMmaSyncF16_16x8x16, kMmaSyncBf16_16x8x16,
                           kWmmaF32_16x16x16, kWmmaF16_16x16x16};
   } else if (sm >= 89) {
@@ -122,7 +132,7 @@ NVIDIATargetInfo getNVIDIATargetInfo(llvm::StringRef smArch) {
     info.archName = "sm_89";
     info.smCount  = 128; // RTX 4090 has 128 SMs
     info.maxWorkgroupMemBytes = 100 * 1024;
-    info.mmaIntrinsics = {kMmaSyncTf32_16x8x8,
+    info.mmaIntrinsics = {kWmmaTf32_16x16x8, kMmaSyncTf32_16x8x8,
                           kMmaSyncF16_16x8x16, kMmaSyncBf16_16x8x16,
                           kWmmaF32_16x16x16, kWmmaF16_16x16x16};
   } else if (sm >= 86) {
@@ -130,7 +140,7 @@ NVIDIATargetInfo getNVIDIATargetInfo(llvm::StringRef smArch) {
     info.archName = "sm_86";
     info.smCount  = 28; // Targeting RTX 3060 as the reference device
     info.maxWorkgroupMemBytes = 100 * 1024;
-    info.mmaIntrinsics = {kMmaSyncTf32_16x8x8,
+    info.mmaIntrinsics = {kWmmaTf32_16x16x8, kMmaSyncTf32_16x8x8,
                           kMmaSyncF16_16x8x16, kMmaSyncBf16_16x8x16,
                           kWmmaF32_16x16x16, kWmmaF16_16x16x16};
   } else if (sm >= 80) {
@@ -138,7 +148,7 @@ NVIDIATargetInfo getNVIDIATargetInfo(llvm::StringRef smArch) {
     info.archName = "sm_80";
     info.smCount  = 108;
     info.maxWorkgroupMemBytes = 164 * 1024;
-    info.mmaIntrinsics = {kMmaSyncTf32_16x8x8,
+    info.mmaIntrinsics = {kWmmaTf32_16x16x8, kMmaSyncTf32_16x8x8,
                           kMmaSyncF16_16x8x16, kMmaSyncBf16_16x8x16,
                           kWmmaF32_16x16x16, kWmmaF16_16x16x16};
   } else if (sm >= 75) {

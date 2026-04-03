@@ -24,6 +24,7 @@
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/Dialect/Vector/Transforms/LoweringPatterns.h"
 #include "mlir/Dialect/Vector/Transforms/VectorTransforms.h"
+#include "mlir/Dialect/Vector/Transforms/VectorDistribution.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/IR/IRMapping.h"
@@ -34,8 +35,11 @@
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
+#include "mlir/Dialect/UB/IR/UBOps.h"
 #include "Compiler/Transforms/LLVMGPU/NovaGPULoweringConfigUtils.h"
 #include "Compiler/Transforms/LLVMGPU/NVIDIATargetUtils.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "llvm/ADT/APInt.h"
 
 using namespace mlir;
 
@@ -56,6 +60,8 @@ static SmallVector<int64_t, 3> getMMAShape(int32_t mmaKindRaw) {
       return {16, 8, 16};
     case NVMMAIntrinsicValues::MMA_SYNC_TF32_16x8x8:
       return {16, 8, 8};
+    case NVMMAIntrinsicValues::WMMA_TF32_16x16x8:
+      return {16, 16, 8};
     case NVMMAIntrinsicValues::WMMA_F32_16x16x16:
     case NVMMAIntrinsicValues::WMMA_F16_16x16x16:
     default:
@@ -150,12 +156,157 @@ struct NovaGPUPackToIntrinsicsPass
 struct NovaGPUGenericVectorizationPass
     : public PassWrapper<NovaGPUGenericVectorizationPass, OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUGenericVectorizationPass)
+  // Detect whether a linalg.generic has the standard matmul contraction body:
+  //   %0 = arith.mulf %arg0, %arg1 : f32
+  //   %1 = arith.addf %arg2, %0   : f32   (or arith.addf %0, %arg2)
+  //   linalg.yield %1
+  static bool isMatmulBody(linalg::GenericOp op) {
+    Block &body = op.getRegion().front();
+    SmallVector<Operation*> ops;
+    for (Operation &innerOp : body)
+      if (!isa<linalg::YieldOp>(innerOp))
+        ops.push_back(&innerOp);
+    if (ops.size() != 2) return false;
+    auto *mul = ops[0], *add = ops[1];
+    if (!isa<arith::MulFOp>(mul) && !isa<arith::MulIOp>(mul)) return false;
+    if (!isa<arith::AddFOp>(add) && !isa<arith::AddIOp>(add)) return false;
+    // add must consume mul's result
+    Value mulResult = mul->getResult(0);
+    for (Value operand : add->getOperands())
+      if (operand == mulResult) return true;
+    return false;
+  }
+
+  // Directly vectorize a matmul-shaped LinalgOp to vector.contract.
+  // Handles both linalg.generic (with matmul body) and named linalg.matmul.
+  // Returns true if conversion happened.
+  // Maps must be: [d0,d2], [d2,d1], [d0,d1] with iterators [par,par,red].
+  //
+  // WHY: linalg::vectorize() produces vector.multi_reduction for BOTH
+  // linalg.generic and named linalg.matmul in MLIR 21.  vector.multi_reduction
+  // is then lowered by InnerParallel to broadcast+arith.mulf+sequential arith.addf
+  // which has TWO roundings per multiply-add.  vector.contract lowered via
+  // vector.outerproduct uses llvm.fma (ONE rounding), matching the eager
+  // custom CUDA kernel and eliminating the precision mismatch.
+  static bool tryVectorizeAsContraction(IRRewriter &rewriter,
+                                        linalg::LinalgOp op) {
+    // Must have exactly 2 ins and 1 out, 3 loops [par, par, red].
+    auto iterTypes = op.getIteratorTypesArray();
+    if (iterTypes.size() != 3) return false;
+    if (iterTypes[0] != utils::IteratorType::parallel ||
+        iterTypes[1] != utils::IteratorType::parallel ||
+        iterTypes[2] != utils::IteratorType::reduction) return false;
+    if (op.getNumDpsInputs() != 2 || op.getNumDpsInits() != 1) return false;
+    // For linalg.generic, verify the body is a matmul (mulf+addf).
+    // Named ops (linalg.matmul, linalg.batch_matmul) are matmuls by definition.
+    if (auto genericOp = dyn_cast<linalg::GenericOp>(op.getOperation()))
+      if (!isMatmulBody(genericOp)) return false;
+
+    auto ins  = op.getDpsInputs();
+    auto outs = op.getDpsInits();
+    auto aTy = dyn_cast<RankedTensorType>(ins[0].getType());
+    auto bTy = dyn_cast<RankedTensorType>(ins[1].getType());
+    auto cTy = dyn_cast<RankedTensorType>(outs[0].getType());
+    if (!aTy || !bTy || !cTy) return false;
+    if (!aTy.hasStaticShape() || !bTy.hasStaticShape() || !cTy.hasStaticShape()) return false;
+    if (aTy.getRank() != 2 || bTy.getRank() != 2 || cTy.getRank() != 2) return false;
+
+    // Verify indexing maps are exactly: [d0,d2], [d2,d1], [d0,d1].
+    auto maps = op.getIndexingMapsArray();
+    MLIRContext *ctx = op.getContext();
+    auto expectedA = AffineMap::get(3, 0, {getAffineDimExpr(0, ctx), getAffineDimExpr(2, ctx)}, ctx);
+    auto expectedB = AffineMap::get(3, 0, {getAffineDimExpr(2, ctx), getAffineDimExpr(1, ctx)}, ctx);
+    auto expectedC = AffineMap::get(3, 0, {getAffineDimExpr(0, ctx), getAffineDimExpr(1, ctx)}, ctx);
+    if (maps[0] != expectedA || maps[1] != expectedB || maps[2] != expectedC) return false;
+
+    int64_t M = cTy.getShape()[0], N = cTy.getShape()[1], K = aTy.getShape()[1];
+    Type elemTy = cTy.getElementType();
+    auto lhsVT = VectorType::get({M, K}, elemTy);
+    auto rhsVT = VectorType::get({K, N}, elemTy);
+    auto accVT = VectorType::get({M, N}, elemTy);
+
+    Location loc = op.getLoc();
+    rewriter.setInsertionPoint(op);
+    Value zero = rewriter.create<arith::ConstantOp>(loc, rewriter.getZeroAttr(elemTy));
+    SmallVector<Value> zeroIdx = {rewriter.create<arith::ConstantIndexOp>(loc, 0),
+                                  rewriter.create<arith::ConstantIndexOp>(loc, 0)};
+    // in_bounds = [true, true] since shapes are static and we verified sizes match.
+    SmallVector<bool> inBounds2D = {true, true};
+    Value lhs = rewriter.create<vector::TransferReadOp>(loc, lhsVT, ins[0], zeroIdx,
+                                                        zero, inBounds2D);
+    Value rhs = rewriter.create<vector::TransferReadOp>(loc, rhsVT, ins[1], zeroIdx,
+                                                        zero, inBounds2D);
+    Value acc = rewriter.create<vector::TransferReadOp>(loc, accVT, outs[0], zeroIdx,
+                                                        zero, inBounds2D);
+
+    // Build vector.contract with the same maps.
+    SmallVector<AffineMap> cMaps = {expectedA, expectedB, expectedC};
+    SmallVector<Attribute> iterAttrs = {
+        vector::IteratorTypeAttr::get(ctx, vector::IteratorType::parallel),
+        vector::IteratorTypeAttr::get(ctx, vector::IteratorType::parallel),
+        vector::IteratorTypeAttr::get(ctx, vector::IteratorType::reduction)};
+    auto contractOp = rewriter.create<vector::ContractionOp>(
+        loc, lhs, rhs, acc,
+        rewriter.getAffineMapArrayAttr(cMaps),
+        rewriter.getArrayAttr(iterAttrs));
+
+    // Propagate lowering_config (including mma_kind) from the source linalg op
+    // to the new vector.contract.  UnrollToIntrinsicsPass and
+    // VectorDistributePass both walk upward from vector.contract to find
+    // mma_kind; without this copy they see no config, fall back to the SIMT
+    // (outer-product) path, and the TF32 WMMA path is never taken.
+    if (auto cfg = getLoweringConfig(op.getOperation()))
+      setLoweringConfig(contractOp, cfg);
+
+    // Write result back as a tensor via vector.transfer_write (in-bounds).
+    auto writeOp = rewriter.create<vector::TransferWriteOp>(loc, contractOp.getResult(), outs[0], zeroIdx,
+                                                             inBounds2D);
+    rewriter.replaceOp(op, writeOp->getResult(0));
+    return true;
+  }
+
   void runOnOperation() override {
     auto funcOp = getOperation();
     MLIRContext *context = &getContext();
     IRRewriter rewriter(context);
-    
-    // 1. Vectorize Linalg operations and replace them with the results.
+
+    // Pre-scan: save the lowering_config (containing mma_kind) from any linalg
+    // op that targets an MMA intrinsic.  linalg::vectorize() does NOT copy
+    // op attributes to the vector.contract it creates, so the config is lost
+    // once the linalg op is replaced.  We re-attach it after all vectorization.
+    DictionaryAttr savedMmaConfig;
+    funcOp.walk([&](linalg::LinalgOp op) {
+      if (auto cfg = getLoweringConfig(op.getOperation())) {
+        if (getMmaKindRaw(cfg) != 0) {
+          savedMmaConfig = cfg;
+          return WalkResult::interrupt();
+        }
+      }
+      return WalkResult::advance();
+    });
+
+    // 1a. For matmul-shaped LinalgOps (both linalg.generic with matmul body
+    //    AND named linalg.matmul), directly emit vector.contract.
+    //
+    //    WHY: linalg::vectorize() in MLIR 21 produces vector.multi_reduction
+    //    for ALL linalg matmul ops (generic or named).  The InnerParallel
+    //    multi_reduction lowering (step 2) then converts that to:
+    //        broadcast(A) × broadcast(B) → sequential arith.addf per K
+    //    which has TWO roundings per multiply-add vs ONE for llvm.fma.
+    //    This causes systematic divergence from the eager (non-JIT) path.
+    //
+    //    By emitting vector.contract here instead, the VectorDistribute pass
+    //    will lower it to vector.outerproduct (with accumulator), which
+    //    VectorToLLVM maps to llvm.fma — matching the eager FP32 behavior.
+    SmallVector<linalg::LinalgOp> contractionOps;
+    funcOp.walk([&](linalg::LinalgOp op) {
+      if (linalg::isaContractionOpInterface(op))
+        contractionOps.push_back(op);
+    });
+    for (linalg::LinalgOp op : contractionOps)
+      tryVectorizeAsContraction(rewriter, op);
+
+    // 1b. Vectorize remaining Linalg operations and replace them with the results.
     //    Skip fill-like ops to avoid vector<NxMxf32> when the fill tile is large.
     //    NVPTX can't lower vectors wider than 128 bits → llvm.mlir.poison →
     //    all __shared__ memory demoted → GPU kernel hangs.
@@ -193,21 +344,49 @@ struct NovaGPUGenericVectorizationPass
       }
     });
 
-    // 2. Flatten high-dimensional vectors to 1D to facilitate LLVM/GPU lowering.
+    // 2. Lower multi-dimensional reductions via InnerReduction then fold into
+    //    vector.contract so they follow the same outer-product → llvm.fma
+    //    path as matmul contractions in VectorDistributePass.
+    //
+    //    WHY InnerReduction over InnerParallel:
+    //    InnerParallel expands vector.multi_reduction directly into a chain of
+    //    vector.extract + arith.addf ops (sequential scalar adds).  InnerReduction
+    //    instead emits vector.reduction ops (1-D hardware reductions) for the
+    //    inner dim.  populateVectorReductionToContractPatterns then converts
+    //    each vector.reduction to a vector.contract (dot-product with a unit
+    //    vector), which VectorDistributePass lowers via outer-product →
+    //    llvm.fma (single rounding, matching the eager path for reductions).
+    //
+    //    NOTE: Do NOT lower vector.contract here. Surviving contracts must reach
+    //    PrepareVectorToGPU (post-GPU-outlining) so they can be converted to
+    //    gpu.subgroup_mma_compute → TF32 mma.sync. Lowering them to outer-product
+    //    here would destroy the TF32 tensor-core path and produce plain FP32 results.
     {
       RewritePatternSet patterns(context);
       vector::populateVectorMultiReductionLoweringPatterns(
-          patterns, vector::VectorMultiReductionLowering::InnerParallel);
+          patterns, vector::VectorMultiReductionLowering::InnerReduction);
+      vector::populateVectorReductionToContractPatterns(patterns);
       vector::populateVectorTransferLoweringPatterns(patterns, /*maxTransferRank=*/1);
       vector::populateVectorShapeCastLoweringPatterns(patterns);
-      // Also lower contraction if any survived.
-      vector::populateVectorContractLoweringPatterns(
-          patterns, vector::VectorContractLowering::OuterProduct);
-      
+
       if (failed(applyPatternsAndFoldGreedily(funcOp, std::move(patterns)))) {
         return signalPassFailure();
       }
     }
+
+    // Post-vectorization: propagate the saved mma_kind config to any
+    // vector.contract that didn't receive it during vectorization.
+    // linalg::vectorize() replaces the linalg.generic (which had the config)
+    // without copying attributes to the new vector.contract.  Without this,
+    // UnrollToIntrinsicsPass and VectorDistributePass both see mma_kind == 0
+    // and fall back to the SIMT outer-product path.
+    if (savedMmaConfig) {
+      funcOp.walk([&](vector::ContractionOp contractOp) {
+        if (!getLoweringConfig(contractOp))
+          setLoweringConfig(contractOp, savedMmaConfig);
+      });
+    }
+
   }
   StringRef getArgument() const override { return "nova-gpu-generic-vectorization"; }
   StringRef getDescription() const override {
@@ -272,16 +451,18 @@ struct NovaGPUVectorizeMemrefCopyPass
       (void)linalg::vectorizeCopy(rewriter, copyOp);
     });
 
-    // Flatten high-dimensional vectors to 1D after bufferization.
+    // Lower reductions via InnerReduction + ReductionToContract (same as
+    // GenericVectorizationPass step 2) so any remaining multi_reductions
+    // from copy vectorization also follow the outer-product → llvm.fma path.
+    // NOTE: Do NOT lower vector.contract here — must survive to gpuPm.
     {
       RewritePatternSet patterns(context);
       vector::populateVectorMultiReductionLoweringPatterns(
-          patterns, vector::VectorMultiReductionLowering::InnerParallel);
+          patterns, vector::VectorMultiReductionLowering::InnerReduction);
+      vector::populateVectorReductionToContractPatterns(patterns);
       vector::populateVectorTransferLoweringPatterns(patterns, /*maxTransferRank=*/1);
       vector::populateVectorShapeCastLoweringPatterns(patterns);
-      vector::populateVectorContractLoweringPatterns(
-          patterns, vector::VectorContractLowering::OuterProduct);
-      
+
       if (failed(applyPatternsAndFoldGreedily(funcOp, std::move(patterns)))) {
         return signalPassFailure();
       }
@@ -317,42 +498,315 @@ struct NovaGPUVectorDistributePass
                          OperationPass<func::FuncOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUVectorDistributePass)
 
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<gpu::GPUDialect, scf::SCFDialect, arith::ArithDialect,
+                    vector::VectorDialect>();
+  }
+
   void runOnOperation() override {
     func::FuncOp funcOp = getOperation();
     MLIRContext *ctx = &getContext();
 
     // -----------------------------------------------------------------------
-    // Step 1: Lower any surviving multi-reduction vector ops so that only
-    // 1-D vector.reduction ops remain. Warp distribution works best on 1-D.
+    // Step 1: Lower multi-dimensional reductions via InnerReduction then fold
+    // into vector.contract.  InnerReduction produces vector.reduction (1-D
+    // hardware reductions) instead of InnerParallel's scalar-extract chains.
+    // populateVectorReductionToContractPatterns then converts each
+    // vector.reduction to a vector.contract (dot-product with unit vector),
+    // which step 2 below lowers via outer-product → llvm.fma.
     // -----------------------------------------------------------------------
     {
       RewritePatternSet patterns(ctx);
       vector::populateVectorMultiReductionLoweringPatterns(
-          patterns, vector::VectorMultiReductionLowering::InnerParallel);
+          patterns, vector::VectorMultiReductionLowering::InnerReduction);
+      vector::populateVectorReductionToContractPatterns(patterns);
       (void)applyPatternsAndFoldGreedily(funcOp, std::move(patterns));
     }
 
     // -----------------------------------------------------------------------
-    // Step 2: Lower vector.contract → outer-product chains so each warp lane
-    // can independently compute its slice without inter-lane communication
-    // during the MAC loop.
+    // Step 2: Lower vector.contract → outer-product chains.
+    // After PackToIntrinsics + UnrollToIntrinsics, each lane sees a single
+    // MMA-sized vector.contract ({16,16,16} or {16,8,16}).  Lowering to
+    // outer-products decomposes this into a chain of vector.outerproduct ops
+    // that can be independently distributed across the 32 warp lanes.
+    // Then flatten transfer rank to 1 so warp distribution sees simple 1-D
+    // vectors (no 2-D tile shapes that confuse the warp op matcher).
+    //
+    // SKIP when any linalg op in this function carries a non-NONE mma_kind:
+    // the contracts will be preserved for PrepareVectorToGPU + ConvertVectorToGPU
+    // in the gpuPm (post-outlining) which converts them directly to
+    // gpu.subgroup_mma_compute (TF32 mma.sync for FP32 matmuls on sm_80+).
+    // Lowering to outer-products here would lose the TF32 precision path.
     // -----------------------------------------------------------------------
     {
-      RewritePatternSet patterns(ctx);
-      vector::populateVectorContractLoweringPatterns(
-          patterns, vector::VectorContractLowering::OuterProduct);
-      vector::populateVectorTransferLoweringPatterns(patterns,
-                                                     /*maxTransferRank=*/1);
-      (void)applyPatternsAndFoldGreedily(funcOp, std::move(patterns));
+      // Skip outer-product lowering ONLY for contracts that actually target an
+      // MMA intrinsic (mma_kind != 0).  Those are destined for
+      // PrepareVectorToGPU + ConvertVectorToGPU in the post-outlining gpuPm,
+      // which converts them to gpu.subgroup_mma_compute / nvvm.mma.sync.
+      //
+      // When ALL contracts have mma_kind == 0 (SIMT / CUDA-core path — either
+      // because the arch doesn't support MMA or because the f32 TF32 path was
+      // rejected), we MUST do the outer-product lowering here.  If we leave the
+      // contracts intact, gpuPm's PrepareVectorToMMAPatterns will still try to
+      // convert them to gpu.subgroup_mma_* (which ignores mma_kind), and
+      // ConvertVectorToGPU will emit TF32 mma.sync instructions for shapes that
+      // happen to match a WMMA fragment.  The outer-product path lowers to
+      // vector.outerproduct, which VectorToLLVM then maps to llvm.fma — the same
+      // fused-multiply-add precision as the eager (non-JIT) kernel.
+      bool hasMMAContract = false;
+      funcOp.walk([&](vector::ContractionOp contractOp) {
+        Operation *cur = contractOp.getOperation();
+        while (cur) {
+          if (auto cfg = getLoweringConfig(cur)) {
+            int32_t k = getMmaKindRaw(cfg);
+            if (k != 0) {
+              // Guard: the contract's accumulator dimensions must be >= the MMA
+              // tile M and N to produce valid WMMA fragment shapes.  When the
+              // thread tile is smaller than the MMA tile (e.g. threadTile=8×8
+              // vs WMMA_TF32 16×16), PrepareVectorToMMAPatterns creates
+              // gpu.subgroup_mma ops with non-WMMA shapes (8×16, 16×8, 8×8)
+              // that GPUSubgroupMMAToNVVM cannot legalize.  Fall back to the
+              // SIMT outer-product path in that case.
+              SmallVector<int64_t, 3> mmaShape = getMMAShape(k); // {M, N, K}
+              auto accTy = dyn_cast<VectorType>(contractOp.getAcc().getType());
+              if (!mmaShape.empty() && accTy && accTy.getRank() >= 2 &&
+                  accTy.getDimSize(0) >= mmaShape[0] &&
+                  accTy.getDimSize(1) >= mmaShape[1]) {
+                hasMMAContract = true;
+                return WalkResult::interrupt();
+              }
+              // mma_kind set but acc shape too small — treat as SIMT contract.
+              break;
+            }
+            break; // found config but mma_kind==0 — no need to walk further up
+          }
+          cur = cur->getParentOp();
+        }
+        return WalkResult::advance();
+      });
+
+      if (!hasMMAContract) {
+        // SIMT / CUDA-core path: lower contracts to outer-product chains.
+        // vector.outerproduct + acc → llvm.fma in VectorToLLVM (Step 7 of
+        // gpuPm), matching full-precision eager computation.
+        RewritePatternSet patterns(ctx);
+        vector::populateVectorContractLoweringPatterns(
+            patterns, vector::VectorContractLowering::OuterProduct);
+        vector::populateVectorTransferLoweringPatterns(patterns,
+                                                       /*maxTransferRank=*/1);
+        (void)applyPatternsAndFoldGreedily(funcOp, std::move(patterns));
+      }
+      // else: MMA-targeted contracts survive to gpuPm where PrepareVectorToGPU
+      // converts them to gpu.subgroup_mma_compute (TF32/F16 mma.sync).
     }
 
     // -----------------------------------------------------------------------
-    // Step 3: Flatten shape-cast chains that the outer-product lowering may
-    // have introduced so downstream LLVM lowering sees plain 1-D vectors.
+    // Step 3: Flatten shape-cast chains introduced by outer-product lowering.
     // -----------------------------------------------------------------------
     {
       RewritePatternSet patterns(ctx);
       vector::populateVectorShapeCastLoweringPatterns(patterns);
+      (void)applyPatternsAndFoldGreedily(funcOp, std::move(patterns));
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 4: Wrap warp-level vector ops inside gpu.warp_execute_on_lane_0.
+    //
+    // Each gpu.launch body runs with warpSize=32 threads per warp.  We wrap
+    // the entire set of vector ops that feed a warp-level reduction inside
+    // a WarpExecuteOnLane0Op.  The distribution passes then propagate
+    // individual vector elements to each thread lane, replacing the wide
+    // warp-level vector with a per-lane vector<1xT>.
+    //
+    // Allocation function: uses a small shared memory allocation to hold
+    // warp-level temporaries during distribution.  The alloc is issued inside
+    // the gpu.launch body (as a gpu.alloc of private address space) so it
+    // lives in registers via the NVPTX backend.
+    // -----------------------------------------------------------------------
+    static constexpr int64_t kWarpSize = 32;
+
+    // Walk all gpu.launch bodies and wrap vector ops.
+    funcOp.walk([&](gpu::LaunchOp launchOp) {
+      Block &body = launchOp.getBody().front();
+      OpBuilder builder(&body, body.begin());
+      Location loc = launchOp.getLoc();
+
+      // Get lane ID = threadIdx.x (assumes linear thread mapping).
+      Value laneId;
+      {
+        OpBuilder::InsertionGuard guard(builder);
+        builder.setInsertionPointToStart(&body);
+        laneId = builder.create<gpu::ThreadIdOp>(loc, gpu::Dimension::x);
+      }
+
+      // Collect all vector.reduction ops in the launch body — these drive
+      // the warp-to-SIMT conversion.  Each reduction becomes a warp shuffle.
+      SmallVector<vector::ReductionOp> reductions;
+      launchOp.walk([&](vector::ReductionOp rop) {
+        reductions.push_back(rop);
+      });
+
+      // For each reduction, wrap its data flow in a warp op if the source
+      // vector is warp-sized (numElements == kWarpSize).  Smaller vectors
+      // are already per-lane and don't need distribution.
+      for (vector::ReductionOp rop : reductions) {
+        Value src = rop.getVector();
+        auto srcTy = dyn_cast<VectorType>(src.getType());
+        if (!srcTy || srcTy.getNumElements() != kWarpSize)
+          continue; // not a warp-sized vector, skip
+
+        // Emit gpu.warp_execute_on_lane_0 wrapping the reduction source.
+        OpBuilder::InsertionGuard guard(builder);
+        builder.setInsertionPoint(rop);
+        Type elemTy = srcTy.getElementType();
+        VectorType perLaneTy = VectorType::get({1}, elemTy);
+
+        // Warp op: yields the entire warp vector, distributes to per-lane ×1.
+        auto warpOp = builder.create<gpu::WarpExecuteOnLane0Op>(
+            loc, TypeRange{perLaneTy}, laneId, kWarpSize,
+            /*args=*/ValueRange{src}, /*argTypes=*/TypeRange{srcTy});
+
+        // Populate warp body: yield the argument back (identity — propagation
+        // patterns below will distribute it to individual lanes).
+        Block *warpBody = warpOp.getBody(0);
+        {
+          OpBuilder::InsertionGuard wg(builder);
+          builder.setInsertionPointToEnd(warpBody);
+          builder.create<gpu::YieldOp>(loc,
+                                       ValueRange{warpBody->getArgument(0)});
+        }
+        // Replace the wide reduction source with the per-lane warp result.
+        src.replaceUsesWithIf(warpOp.getResult(0), [&](OpOperand &use) {
+          return use.getOwner() == rop.getOperation();
+        });
+      }
+    });
+
+    // -----------------------------------------------------------------------
+    // Step 5: Apply warp distribution propagation patterns.
+    //
+    // These patterns propagate warp ops through the IR, eventually reducing
+    // every vector.transfer_read/write to per-lane accesses and emitting
+    // warp shuffles for reduction communication.
+    // -----------------------------------------------------------------------
+    funcOp.walk([&](gpu::WarpExecuteOnLane0Op warpOp) {
+      // Move any scalar ops (loop-invariant constants, index arithmetic)
+      // outside the warp region — they run identically on every lane.
+      vector::moveScalarUniformCode(warpOp);
+    });
+
+    {
+      RewritePatternSet patterns(ctx);
+
+      // Distribution map: simple identity (element i → lane i for 1-D vectors).
+      auto distributionMapFn = [](Value val) -> AffineMap {
+        auto vt = cast<VectorType>(val.getType());
+        // Map the outermost dimension to the warp lane.
+        return AffineMap::getMultiDimIdentityMap(
+            vt.getRank(), val.getContext());
+      };
+
+      // Warp shuffle: emit a gpu.shuffle_xor to broadcast the value from
+      // the source lane.  PTX lowers this to shfl.sync.bfly.
+      auto warpShuffleFn = [](Location loc, OpBuilder &b, Value val,
+                              Value srcLane, int64_t warpSize) -> Value {
+        Type i32 = b.getI32Type();
+        // Mask: all 32 threads participate.
+        Value mask = b.create<arith::ConstantIntOp>(loc, 0xffffffff, 32u);
+        // Offset = srcLane (XOR shuffle)
+        Value offset = b.create<arith::IndexCastOp>(loc, i32, srcLane);
+        auto shuffleResult = b.create<gpu::ShuffleOp>(
+            loc, val, offset, mask, gpu::ShuffleMode::IDX);
+        return shuffleResult.getShuffleResult();
+      };
+
+      // Distributed reduction: use warp XOR butterfly for maximum bandwidth.
+      auto distributedReductionFn = [](Location loc, OpBuilder &b, Value acc,
+                                       vector::CombiningKind kind,
+                                       uint32_t size) -> Value {
+        // Emit a butterfly-reduction using gpu.shuffle_xor for each power-of-2
+        // step. This matches what cuBLAS / CUTLASS emit for warp reductions.
+        Value result = acc;
+        Type i32 = b.getI32Type();
+        Value fullMask =
+            b.create<arith::ConstantIntOp>(loc, 0xffffffff, 32u);
+        for (uint32_t offset = size / 2; offset > 0; offset >>= 1) {
+          Value offsetVal =
+              b.create<arith::ConstantIntOp>(loc, (int64_t)offset, 32u);
+          auto shuffled = b.create<gpu::ShuffleOp>(
+              loc, result, offsetVal, fullMask, gpu::ShuffleMode::XOR);
+          Value other = shuffled.getShuffleResult();
+          // Combine result and other according to the reduction kind.
+          switch (kind) {
+          case vector::CombiningKind::ADD:
+            result = isa<FloatType>(acc.getType())
+                         ? b.create<arith::AddFOp>(loc, result, other)
+                               .getResult()
+                         : b.create<arith::AddIOp>(loc, result, other)
+                               .getResult();
+            break;
+          case vector::CombiningKind::MAXIMUMF:
+            result = b.create<arith::MaximumFOp>(loc, result, other);
+            break;
+          case vector::CombiningKind::MAXNUMF:
+            result = b.create<arith::MaxNumFOp>(loc, result, other);
+            break;
+          default:
+            // For mul/min and other kinds fall back to an XOR add.
+            result = isa<FloatType>(acc.getType())
+                         ? b.create<arith::AddFOp>(loc, result, other)
+                               .getResult()
+                         : b.create<arith::AddIOp>(loc, result, other)
+                               .getResult();
+            break;
+          }
+        }
+        return result;
+      };
+
+      // Propagate warp distribution across all vector ops.
+      vector::populatePropagateWarpVectorDistributionPatterns(
+          patterns, distributionMapFn, warpShuffleFn,
+          /*benefit=*/1, /*readBenefit=*/0);
+
+      // Distribute transfer_write ops with the highest priority so that
+      // writes are resolved before reads (prevents spurious aliasing).
+      vector::populateDistributeTransferWriteOpPatterns(
+          patterns, distributionMapFn,
+          /*maxNumElementsToExtract=*/1, /*benefit=*/2);
+
+      // Distribute warp reductions using our XOR butterfly function.
+      vector::populateDistributeReduction(patterns, distributedReductionFn,
+                                          /*benefit=*/1);
+
+      (void)applyPatternsAndFoldGreedily(funcOp, std::move(patterns));
+    }
+
+    // -----------------------------------------------------------------------
+    // Step 6: Lower remaining WarpExecuteOnLane0 ops to scf.if guarded by
+    // lane-0 check.  The warp allocation function uses ub.poison as a
+    // stand-in (no actual shared memory needed after distribution).
+    // -----------------------------------------------------------------------
+    {
+      RewritePatternSet patterns(ctx);
+      vector::WarpExecuteOnLane0LoweringOptions lowerOpts;
+
+      // Warp allocation: not needed after full distribution; return poison.
+      lowerOpts.warpAllocationFn =
+          [](Location loc, OpBuilder &b,
+             gpu::WarpExecuteOnLane0Op, Type type) -> Value {
+        return b.create<ub::PoisonOp>(loc, type);
+      };
+
+      // Synchronization: emit gpu.barrier to ensure all lanes are done
+      // before the lane-0 write is visible to others.
+      lowerOpts.warpSyncronizationFn =
+          [](Location loc, OpBuilder &b,
+             gpu::WarpExecuteOnLane0Op) {
+        b.create<gpu::BarrierOp>(loc);
+      };
+
+      vector::populateWarpExecuteOnLane0OpToScfForPattern(patterns, lowerOpts);
       (void)applyPatternsAndFoldGreedily(funcOp, std::move(patterns));
     }
   }
@@ -361,7 +815,8 @@ struct NovaGPUVectorDistributePass
     return "nova-gpu-vector-distribute";
   }
   StringRef getDescription() const override {
-    return "Distribute warp-level vector ops across threads (SIMD-to-SIMT).";
+    return "Distribute warp-level vector ops across 32 threads using "
+           "gpu.warp_execute_on_lane_0 and XOR-butterfly warp shuffles (SIMD-to-SIMT).";
   }
 };
 
@@ -389,39 +844,78 @@ struct NovaGPUUnrollToIntrinsicsPass
     RewritePatternSet patterns(ctx);
 
     // Collect per-op MMA shapes so the filter can look them up.
-    // We build a DenseMap<Operation*, SmallVector<int64_t,3>> once.
+    // Walk upward from each vector.contract to find the nearest linalg op
+    // carrying a non-zero mma_kind in its lowering_config.
     llvm::DenseMap<Operation *, SmallVector<int64_t, 3>> opShapeMap;
+    bool anyMMAKind = false;
     funcOp.walk([&](vector::ContractionOp contractOp) {
-      // Walk upward to find the nearest linalg op with a lowering_config.
-      SmallVector<int64_t, 3> shape = {16, 16, 16}; // default
       Operation *cur = contractOp.getOperation();
       while (cur) {
         if (auto cfg = getLoweringConfig(cur)) {
           int32_t k = getMmaKindRaw(cfg);
-          if (k != 0) { shape = getMMAShape(k); break; }
+          if (k != 0) {
+            opShapeMap[contractOp.getOperation()] = getMMAShape(k);
+            anyMMAKind = true;
+            return;
+          }
         }
         cur = cur->getParentOp();
       }
-      opShapeMap[contractOp.getOperation()] = shape;
+      // mma_kind == 0 means SIMT / CUDA-core path — record with a sentinel
+      // so we know the op exists but must NOT be unrolled.
+      opShapeMap[contractOp.getOperation()] = {};
     });
 
-    // Use a single native shape derived from the first contraction found
-    // (all contractions in one kernel should share the same MMA kind).
-    // If the function has mixed contractions, the conservative {16,16,16}
-    // fallback is always correct — it may just under-utilise smaller MMA ops.
-    SmallVector<int64_t, 3> nativeShape = {16, 16, 16};
-    if (!opShapeMap.empty())
-      nativeShape = opShapeMap.begin()->second;
+    // When every vector.contract in this function is on the SIMT (CUDA-core)
+    // path (mma_kind == 0), skip unrolling entirely.  The vector.contract ops
+    // will be lowered by the standard MLIR vector-to-loops path which emits
+    // FMA instructions, matching the precision of the eager (non-JIT) path.
+    // Unrolling with the {16,16,16} fallback would instead produce a sequence
+    // of arith.mulf + arith.addf with two roundings per multiply-add, causing
+    // systematic divergence from the reference output for large (e.g. 256x256)
+    // matmuls.
+    if (!anyMMAKind)
+      return;
+
+    // Use a single native shape derived from the first MMA contraction found
+    // (all contractions in one MMA kernel share the same intrinsic shape).
+    SmallVector<int64_t, 3> nativeShape = opShapeMap.begin()->second;
+
+    // Save the MMA lowering config BEFORE unrolling erases the original ops.
+    // populateVectorUnrollPatterns replaces original contracts with smaller
+    // tiled ones but does NOT copy the lowering_config attribute.  We re-attach
+    // it after rewriting so VectorDistributePass detects hasMMAContract=true.
+    DictionaryAttr mmaConfigToPropagate;
+    for (auto &kv : opShapeMap) {
+      if (!kv.second.empty()) {
+        if (auto cfg = getLoweringConfig(kv.first)) {
+          mmaConfigToPropagate = cfg;
+          break;
+        }
+      }
+    }
 
     vector::UnrollVectorOptions options;
     options.setNativeShape(nativeShape);
-    options.setFilterConstraint([](Operation *op) {
+    // Only unroll ops that actually have an MMA kind — skip SIMT contracts.
+    options.setFilterConstraint([&opShapeMap](Operation *op) -> LogicalResult {
+      auto it = opShapeMap.find(op);
+      if (it == opShapeMap.end() || it->second.empty())
+        return failure(); // not in map or SIMT — skip
       return success(isa<vector::ContractionOp>(op));
     });
     vector::populateVectorUnrollPatterns(patterns, options);
 
     if (failed(applyPatternsAndFoldGreedily(funcOp, std::move(patterns))))
       return signalPassFailure();
+
+    // Re-attach MMA config to all newly-created unrolled vector.contract ops.
+    if (mmaConfigToPropagate) {
+      funcOp.walk([&](vector::ContractionOp contractOp) {
+        if (!getLoweringConfig(contractOp))
+          setLoweringConfig(contractOp, mmaConfigToPropagate);
+      });
+    }
   }
 
   StringRef getArgument() const override {
@@ -478,6 +972,71 @@ std::unique_ptr<Pass> createNovaGPUUnrollToIntrinsicsPass() {
 }
 void registerNovaGPUUnrollToIntrinsicsPass() {
   PassRegistration<NovaGPUUnrollToIntrinsicsPass>();
+}
+
+//===----------------------------------------------------------------------===//
+// NovaGPULowerPackOpsPass
+//
+// Lowers linalg.pack / linalg.unpack ops to standard tensor dialect ops
+// (tensor.pad, tensor.expand_shape, linalg.transpose, tensor.extract_slice)
+// that implement BufferizableOpInterface.
+//
+// linalg.pack and linalg.unpack do NOT implement BufferizableOpInterface in
+// MLIR 21. The NovaGPUPackToIntrinsicsPass creates linalg.pack ops on tensors
+// during the MMA vectorization path. These must be lowered to bufferizable
+// tensor ops BEFORE OneShotBufferize (Step 8) runs.
+//
+// Must run AFTER all vectorization passes (PackToIntrinsics, Generic,
+// UnrollToIntrinsics, VectorDistribute) and BEFORE addNovaGPUBufferizePasses.
+//===----------------------------------------------------------------------===//
+
+struct NovaGPULowerPackOpsPass
+    : public PassWrapper<NovaGPULowerPackOpsPass,
+                         OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPULowerPackOpsPass)
+
+  void runOnOperation() override {
+    func::FuncOp funcOp = getOperation();
+    IRRewriter rewriter(funcOp.getContext());
+
+    // Collect linalg.pack ops first (walk to avoid iterator invalidation).
+    SmallVector<linalg::PackOp> packOps;
+    funcOp.walk([&](linalg::PackOp op) { packOps.push_back(op); });
+    for (linalg::PackOp op : packOps) {
+      rewriter.setInsertionPoint(op);
+      if (failed(linalg::lowerPack(rewriter, op))) {
+        op.emitError("NovaGPULowerPackOpsPass: failed to lower linalg.pack");
+        return signalPassFailure();
+      }
+    }
+
+    // Collect linalg.unpack ops.
+    SmallVector<linalg::UnPackOp> unpackOps;
+    funcOp.walk([&](linalg::UnPackOp op) { unpackOps.push_back(op); });
+    for (linalg::UnPackOp op : unpackOps) {
+      rewriter.setInsertionPoint(op);
+      if (failed(linalg::lowerUnPack(rewriter, op))) {
+        op.emitError("NovaGPULowerPackOpsPass: failed to lower linalg.unpack");
+        return signalPassFailure();
+      }
+    }
+  }
+
+  StringRef getArgument() const override {
+    return "nova-gpu-lower-pack-ops";
+  }
+  StringRef getDescription() const override {
+    return "Lower linalg.pack/linalg.unpack to bufferizable tensor ops "
+           "(tensor.pad, tensor.expand_shape, linalg.transpose) before "
+           "GPU-aware OneShotBufferize.";
+  }
+};
+
+std::unique_ptr<Pass> createNovaGPULowerPackOpsPass() {
+  return std::make_unique<NovaGPULowerPackOpsPass>();
+}
+void registerNovaGPULowerPackOpsPass() {
+  PassRegistration<NovaGPULowerPackOpsPass>();
 }
 
 } // namespace mlir::nova

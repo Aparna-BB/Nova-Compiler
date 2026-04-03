@@ -58,14 +58,20 @@ struct SimtTilePair {
 
 // Mirrors IREE's getMatmulConfig() table. Listed from largest to smallest;
 // we pick the first one whose tile sizes divide the problem dimensions.
+// K-tile=16 matches the eager custom CUDA kernel (BK=16 in GenMatmul.cu).
+// Using the same K-tile ensures both paths accumulate partial sums in the
+// same order, keeping f32 rounding differences below the test tolerance.
 static constexpr SimtTilePair kSimtTable[] = {
-    {{ 32, 128, 32}, {32,  8, 1}},  // 256 threads
+    {{ 32, 128, 16}, {32,  8, 1}},  // 256 threads
     {{128,  64,  8}, {16,  8, 1}},  // 128 threads
-    {{ 16, 256, 32}, {64,  2, 1}},  // 128 threads
-    {{  8,  32, 32}, { 8,  8, 1}},  //  64 threads
+    {{ 16, 256, 16}, {64,  2, 1}},  // 128 threads
+    {{  8,  32, 16}, { 8,  8, 1}},  //  64 threads
     {{ 32, 128,  4}, {32,  8, 1}},  // 256 threads
     {{  8, 128,  4}, {32,  1, 1}},  //  32 threads
     {{ 16,  64,  4}, {16,  2, 1}},  //  32 threads
+    // Entries for dims divisible by 4 but not 8/16/32 (e.g. 132 = 4×33):
+    {{  4, 128,  4}, {16,  2, 1}},  //  32 threads
+    {{  4,  64,  4}, { 8,  2, 1}},  //  16 threads
     {{  1, 128,  8}, {32,  1, 1}},  //  32 threads
 };
 
@@ -173,6 +179,14 @@ static MatmulDims inferMatmulDims(linalg::LinalgOp op) {
 }
 
 //===----------------------------------------------------------------------===//
+// Forward declarations
+//===----------------------------------------------------------------------===//
+
+static LogicalResult setSimtConfig(linalg::LinalgOp matmul,
+                                   const MatmulDims &dims,
+                                   int numLoops);
+
+//===----------------------------------------------------------------------===//
 // MMA-based config selection
 //===----------------------------------------------------------------------===//
 
@@ -220,14 +234,59 @@ static LogicalResult trySetMMAConfig(linalg::LinalgOp matmul,
   wgN   = std::min(wgN, dims.N);
   kStep = std::min(kStep, dims.K);
 
-  int64_t threadTileM = 8;
-  int64_t threadTileN = 8;
+  // Ensure wgM/wgN are multiples of the MMA tile size.  std::min above can
+  // produce a non-aligned value (e.g. dims.M=129 → wgM=129 which is not a
+  // multiple of mSize=16).  MMA tiles require the workgroup tile to be an
+  // exact multiple; otherwise the tiling leaves a partial tile that shares
+  // memory with the next workgroup → out-of-bounds accumulation.
+  wgM = (wgM / info->mSize) * info->mSize;
+  wgN = (wgN / info->nSize) * info->nSize;
+  if (wgM == 0 || wgN == 0)
+    return setSimtConfig(matmul, dims, numLoops);
 
-  // [Doc5] Uses kTargetThreadsPerBlock (256) instead of kMaxThreadsPerBlock (1024)
-  while ((wgM / threadTileM) * (wgN / threadTileN) > kTargetThreadsPerBlock &&
+  // WMMA requires the K dimension to be an exact multiple of kStep.
+  // If K % kStep != 0, the K loop emits a partial tile that loads from
+  // A[m, k : k+kStep] / B[k : k+kStep, n] past the end of the tensor →
+  // CUDA_ERROR_ILLEGAL_ADDRESS at runtime.
+  if (dims.K % kStep != 0)
+    return setSimtConfig(matmul, dims, numLoops);
+
+  // WMMA TF32 (m16n16k8): cap wgN at 64 to keep shared memory under 48 KB.
+  // With wgM=128, wgN=128: peak SRAM = A(8KB)+B(8KB)+C(64KB) = 80KB > 48KB.
+  // With wgN=64: A(8KB)+B(4KB)+C(32KB) = 44KB ≤ 48KB.
+  if (intrinsic == NVMMAIntrinsicValues::WMMA_TF32_16x16x8)
+    wgN = std::min(wgN, int64_t(64));
+
+  // Thread tile must equal the MMA tile (info->mSize × info->nSize) so that
+  // after Step-5 thread-level tiling, each thread linalg op has exactly the
+  // native MMA shape.  NovaGPUGenericVectorizationPass then creates a
+  // vector.contract with ACC vector<mSize × nSize × f32>, which
+  // NovaGPUUnrollToIntrinsicsPass can unroll to the native MMA shape and
+  // PrepareVectorToMMAPatterns can map to valid WMMA fragments.
+  //
+  // Previous value (8×8) was smaller than WMMA_TF32 (16×16), causing
+  // PrepareVectorToMMAPatterns to emit gpu.subgroup_mma_load_matrix with
+  // non-standard shapes (8×16, 16×8, 8×8) that GPUSubgroupMMAToNVVM could
+  // not legalize.
+  int64_t threadTileM = info->mSize;
+  int64_t threadTileN = info->nSize;
+
+  // For MMA, each "virtual thread" corresponds to one GPU warp (32 threads)
+  // because WMMA ops are warp-collective.  Cap the number of warps to
+  // kTargetThreadsPerBlock / kWarpSize so the total GPU thread count stays
+  // within kTargetThreadsPerBlock.
+  int64_t maxWarps = kTargetThreadsPerBlock / kWarpSize;
+  while ((wgM / threadTileM) * (wgN / threadTileN) > maxWarps &&
          wgN > threadTileN) {
     wgN /= 2;
   }
+
+  // WMMA requires M and N to be exact multiples of the final workgroup tiles.
+  // A partial output tile (e.g. M=129 with wgM=128) creates a workgroup that
+  // covers M=[128, 256) but the tensor only has 129 rows → out-of-bounds
+  // fragment loads / stores → wrong gradients or CUDA_ERROR_ILLEGAL_ADDRESS.
+  if (dims.M % wgM != 0 || dims.N % wgN != 0)
+    return setSimtConfig(matmul, dims, numLoops);
 
   auto contractionDims = mlir::linalg::inferContractionDims(matmul);
   SmallVector<int64_t> workgroupTiles(numLoops, 0);

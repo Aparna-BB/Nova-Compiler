@@ -26,6 +26,10 @@ enum class NVMMAIntrinsicValues : int32_t {
   MMA_SYNC_F16_16x8x16  = 3,
   MMA_SYNC_BF16_16x8x16 = 4,
   MMA_SYNC_TF32_16x8x8  = 5,
+  // WMMA TF32: f32 inputs → TF32 truncation in HW → f32 accumulator.
+  // Shape m=16, n=16, k=8 matches the nvcuda::wmma::fragment<precision::tf32>
+  // API on Ampere, giving the same TF32 precision as cuBLAS FAST_TF32.
+  WMMA_TF32_16x16x8  = 6,
 };
 
 //===----------------------------------------------------------------------===//
