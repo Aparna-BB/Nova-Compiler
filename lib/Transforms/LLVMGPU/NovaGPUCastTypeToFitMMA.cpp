@@ -141,6 +141,18 @@ struct NovaGPUCastTypeToFitMMAPass
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUCastTypeToFitMMAPass)
 
   void runOnOperation() override {
+    // This pass normalizes strided-memref indices for WMMA load/store ops
+    // (gpu::SubgroupMmaLoadMatrixOp / gpu::SubgroupMmaStoreMatrixOp).
+    //
+    // For the nvgpu.mma.sync path (useNvGpu=true, Ampere native, sm_80+):
+    //   nvgpu.mma.sync accepts f32 operands directly and truncates to TF32 in
+    //   hardware. No type casting is needed and these patterns are no-ops since
+    //   gpu::SubgroupMma* ops are absent. The pass is safe to run on both paths.
+    //
+    // For the WMMA path (useNvGpu=false, gpu.subgroup_mma_*, sm_70–sm_75):
+    //   The normalization patterns fold subview/reinterpret_cast offsets into the
+    //   load/store indices, stripping the 'offset: ?' from operand types before
+    //   GPUSubgroupMMAToNVVM legalization.
     Operation *op = getOperation();
     MLIRContext *ctx = &getContext();
     RewritePatternSet patterns(ctx);
@@ -151,7 +163,8 @@ struct NovaGPUCastTypeToFitMMAPass
 
   StringRef getArgument() const override { return "nova-gpu-cast-type-mma"; }
   StringRef getDescription() const override {
-    return "Canonicalize and normalize MMA operand types for hardware legalization.";
+    return "Normalize MMA load/store memref indices for NVVM legalization. "
+           "No-op for the nvgpu.mma.sync (Ampere native) path.";
   }
 };
 

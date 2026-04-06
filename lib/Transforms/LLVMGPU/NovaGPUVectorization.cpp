@@ -266,9 +266,12 @@ struct NovaGPUGenericVectorizationPass
     if (auto cfg = getLoweringConfig(op.getOperation()))
       setLoweringConfig(contractOp, cfg);
 
-    // Write result back as a tensor via vector.transfer_write (in-bounds).
+    // [RECTIFICATION] Also carry the config to the transfer_write to ensure 
+    // stability through bufferization/hoisting.
     auto writeOp = rewriter.create<vector::TransferWriteOp>(loc, contractOp.getResult(), outs[0], zeroIdx,
                                                              inBounds2D);
+    if (auto cfg = getLoweringConfig(op.getOperation()))
+      setLoweringConfig(writeOp, cfg);
     rewriter.replaceOp(op, writeOp->getResult(0));
     return true;
   }
@@ -551,56 +554,35 @@ struct NovaGPUVectorDistributePass
     // Lowering to outer-products here would lose the TF32 precision path.
     // -----------------------------------------------------------------------
     {
-      // Skip outer-product lowering ONLY for contracts that actually target an
-      // MMA intrinsic (mma_kind != 0).  Those are destined for
-      // PrepareVectorToGPU + ConvertVectorToGPU in the post-outlining gpuPm,
-      // which converts them to gpu.subgroup_mma_compute / nvvm.mma.sync.
+      // Always lower all vector.contract ops via the SIMT outer-product path.
       //
-      // When ALL contracts have mma_kind == 0 (SIMT / CUDA-core path — either
-      // because the arch doesn't support MMA or because the f32 TF32 path was
-      // rejected), we MUST do the outer-product lowering here.  If we leave the
-      // contracts intact, gpuPm's PrepareVectorToMMAPatterns will still try to
-      // convert them to gpu.subgroup_mma_* (which ignores mma_kind), and
-      // ConvertVectorToGPU will emit TF32 mma.sync instructions for shapes that
-      // happen to match a WMMA fragment.  The outer-product path lowers to
-      // vector.outerproduct, which VectorToLLVM then maps to llvm.fma — the same
-      // fused-multiply-add precision as the eager (non-JIT) kernel.
-      bool hasMMAContract = false;
-      funcOp.walk([&](vector::ContractionOp contractOp) {
-        Operation *cur = contractOp.getOperation();
-        while (cur) {
-          if (auto cfg = getLoweringConfig(cur)) {
-            int32_t k = getMmaKindRaw(cfg);
-            if (k != 0) {
-              // Guard: the contract's accumulator dimensions must be >= the MMA
-              // tile M and N to produce valid WMMA fragment shapes.  When the
-              // thread tile is smaller than the MMA tile (e.g. threadTile=8×8
-              // vs WMMA_TF32 16×16), PrepareVectorToMMAPatterns creates
-              // gpu.subgroup_mma ops with non-WMMA shapes (8×16, 16×8, 8×8)
-              // that GPUSubgroupMMAToNVVM cannot legalize.  Fall back to the
-              // SIMT outer-product path in that case.
-              SmallVector<int64_t, 3> mmaShape = getMMAShape(k); // {M, N, K}
-              auto accTy = dyn_cast<VectorType>(contractOp.getAcc().getType());
-              if (!mmaShape.empty() && accTy && accTy.getRank() >= 2 &&
-                  accTy.getDimSize(0) >= mmaShape[0] &&
-                  accTy.getDimSize(1) >= mmaShape[1]) {
-                hasMMAContract = true;
-                return WalkResult::interrupt();
-              }
-              // mma_kind set but acc shape too small — treat as SIMT contract.
-              break;
-            }
-            break; // found config but mma_kind==0 — no need to walk further up
-          }
-          cur = cur->getParentOp();
-        }
-        return WalkResult::advance();
-      });
-
-      if (!hasMMAContract) {
-        // SIMT / CUDA-core path: lower contracts to outer-product chains.
-        // vector.outerproduct + acc → llvm.fma in VectorToLLVM (Step 7 of
-        // gpuPm), matching full-precision eager computation.
+      // DESIGN NOTE — why we do NOT use the nvgpu.mma.sync (tensor core) path:
+      //
+      // nvgpu.mma.sync operates at the level of per-thread fragments.  For
+      // TF32 m16n8k8 each thread in a 32-thread warp holds only 4 A-elements,
+      // 2 B-elements and 4 C-elements.  Correct lowering therefore requires:
+      //   1. Warp-level vector.contract (16×8) distributed to per-thread
+      //      fragments via a warp-distribution pass.
+      //   2. Distributed contracts (vector<2x1>, vector<1x1>, vector<2x2>)
+      //      converted to nvgpu.mma.sync by ConvertVectorToGPU.
+      //
+      // Our current kernel structure assigns one thread per output tile (8
+      // threads each computing a full 16×8 accumulation), NOT 32 threads
+      // cooperating on a single warp tile.  Passing warp-level vectors
+      // (vector<16x8xf32>) directly to nvgpu.mma.sync is architecturally
+      // incorrect — the per-thread type mismatch causes PrepareVectorToMMA
+      // patterns to silently not match, leaving contracts un-lowered, which
+      // then fall through to a broken scalar-loop path that emits a 3-byte
+      // PTX binary (all zeros).
+      //
+      // Implementing proper warp-level tensor-core distribution requires a
+      // non-trivial redesign (assign 32-thread warps to 16×8 tiles, run
+      // warp distribution, emit per-thread fragments).  Until that redesign
+      // is complete, ALL contracts are routed through the outer-product path:
+      //   vector.contract → vector.outerproduct → llvm.fma
+      // This produces numerically correct results (FP32 precision) identical
+      // to the eager path and successfully compiles to valid PTX.
+      {
         RewritePatternSet patterns(ctx);
         vector::populateVectorContractLoweringPatterns(
             patterns, vector::VectorContractLowering::OuterProduct);
@@ -608,8 +590,6 @@ struct NovaGPUVectorDistributePass
                                                        /*maxTransferRank=*/1);
         (void)applyPatternsAndFoldGreedily(funcOp, std::move(patterns));
       }
-      // else: MMA-targeted contracts survive to gpuPm where PrepareVectorToGPU
-      // converts them to gpu.subgroup_mma_compute (TF32/F16 mma.sync).
     }
 
     // -----------------------------------------------------------------------
@@ -902,6 +882,17 @@ struct NovaGPUUnrollToIntrinsicsPass
           mmaConfigToPropagate = cfg;
           break;
         }
+        // [AUDIT] If the config is on a parent op (e.g. linalg.matmul outside the unrolled loop),
+        // we must find it.
+        Operation *cur = kv.first;
+        while (cur) {
+          if (auto cfg = getLoweringConfig(cur)) {
+            mmaConfigToPropagate = cfg;
+            break;
+          }
+          cur = cur->getParentOp();
+        }
+        if (mmaConfigToPropagate) break;
       }
     }
 

@@ -259,6 +259,8 @@ void registerNovaGPUHoistVectorExtractInsertSlicePass();
 std::unique_ptr<Pass> createNovaGPUCastTypeToFitMMAPass();
 void registerNovaGPUCastTypeToFitMMAPass();
 
+/// Lowers prepared vector.contract ops to nvvm.mma.sync (Ampere TF32/F16).
+
 } // namespace nova
 } // namespace mlir
 

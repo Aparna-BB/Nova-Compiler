@@ -50,12 +50,24 @@ using namespace mlir;
 namespace mlir::nova {
 
 /// Returns true if the memref type has a workgroup (shared) memory address
-/// space.  Mirrors IREE's hasSharedMemoryAddressSpace (GPUUtils.cpp:1220).
+/// space.  Handles both the symbolic form (#gpu.address_space<workgroup>) and
+/// the integer form (AS 3) that results after NovaGPULowerMemorySpacePass runs.
+/// NovaGPULowerMemorySpacePass runs before kernel outlining (to keep the
+/// host-side gpu.launch_func operand types consistent with the gpu.func args),
+/// so by the time this pass runs inside the gpu.module the address space is
+/// already the integer value 3 rather than the symbolic attribute.
 static bool hasSharedMemoryAddressSpace(MemRefType memrefType) {
-  auto addrSpace =
-      dyn_cast_if_present<gpu::AddressSpaceAttr>(memrefType.getMemorySpace());
-  return addrSpace &&
-         addrSpace.getValue() == gpu::GPUDialect::getWorkgroupAddressSpace();
+  Attribute space = memrefType.getMemorySpace();
+  if (!space)
+    return false;
+  // Symbolic form: #gpu.address_space<workgroup>
+  if (auto gpuAS = dyn_cast<gpu::AddressSpaceAttr>(space))
+    return gpuAS.getValue() == gpu::GPUDialect::getWorkgroupAddressSpace();
+  // Integer form: AS 3 (NVPTX shared memory) — produced by
+  // NovaGPULowerMemorySpacePass which maps workgroup → 3.
+  if (auto intAS = dyn_cast<IntegerAttr>(space))
+    return intAS.getInt() == 3;
+  return false;
 }
 
 namespace {
