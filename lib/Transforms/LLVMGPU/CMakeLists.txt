@@ -28,6 +28,8 @@ add_mlir_library(NovaLLVMGPUTransforms
   NovaGPULoweringConfigUtils.cpp
   # Phase 3: NVIDIA target description table
   NovaGPUVectorization.cpp
+  NovaGPUVectorCleanup.cpp
+  NovaGPUCastTypeToFitMMA.cpp
   NVIDIATargetUtils.cpp
   # Phase 4: Kernel config heuristic
   NovaKernelConfig.cpp
@@ -111,6 +113,7 @@ add_mlir_library(NovaLLVMGPUTransforms
   MLIRVectorToGPU
   MLIRNVGPUDialect
   MLIRNVGPUUtils
+  MLIRNVGPUToNVVM
   # IREE Dependencies (Using existing Nova linkage/vendored paths if available, otherwise adapting)
   # For now, assuming we implement simplified versions or link against IREE libraries if setup.
   # Given previous context, we likely reimplement simplified passes.

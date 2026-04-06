@@ -64,7 +64,10 @@ static SmallVector<int64_t, 3> getMMAShape(int32_t mmaKindRaw) {
       return {16, 16, 8};
     case NVMMAIntrinsicValues::WMMA_F32_16x16x16:
     case NVMMAIntrinsicValues::WMMA_F16_16x16x16:
+      return {16, 16, 16};
+    case NVMMAIntrinsicValues::NONE:
     default:
+      // Default fallback for NVIDIA Tensor Cores if no specific kind matched.
       return {16, 16, 16};
   }
 }
@@ -82,15 +85,20 @@ static SmallVector<int64_t, 3> getMMAShape(int32_t mmaKindRaw) {
 // This is a prerequisite for NovaGPUUnrollToIntrinsicsPass — the unroll pass
 // can only fire once the inner contraction loop has the exact native MMA shape.
 // Mirrors IREE's GPUTensorTileToSerialLoops + GPUPadMultiByList sequence.
+//
+// NOTE: This pass is currently bypassed in the main pipeline because linalg.pack
+// creates rank-6 tensors that the linalg vectorizer cannot handle as contractions.
+// We instead vectorize the rank-2 op first and then unroll at the vector level.
 //===----------------------------------------------------------------------===//
 
 struct NovaGPUPackToIntrinsicsPass
     : public PassWrapper<NovaGPUPackToIntrinsicsPass,
-                         OperationPass<func::FuncOp>> {
+                         OperationPass<>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUPackToIntrinsicsPass)
 
   void runOnOperation() override {
-    func::FuncOp funcOp = getOperation();
+    auto funcOp = dyn_cast<FunctionOpInterface>(getOperation());
+    if (!funcOp) return;
     MLIRContext *ctx = &getContext();
     IRRewriter rewriter(ctx);
 
@@ -154,7 +162,7 @@ struct NovaGPUPackToIntrinsicsPass
 //===----------------------------------------------------------------------===//
 
 struct NovaGPUGenericVectorizationPass
-    : public PassWrapper<NovaGPUGenericVectorizationPass, OperationPass<func::FuncOp>> {
+    : public PassWrapper<NovaGPUGenericVectorizationPass, OperationPass<>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUGenericVectorizationPass)
   // Detect whether a linalg.generic has the standard matmul contraction body:
   //   %0 = arith.mulf %arg0, %arg1 : f32
@@ -266,7 +274,8 @@ struct NovaGPUGenericVectorizationPass
   }
 
   void runOnOperation() override {
-    auto funcOp = getOperation();
+    auto funcOp = dyn_cast<FunctionOpInterface>(getOperation());
+    if (!funcOp) return;
     MLIRContext *context = &getContext();
     IRRewriter rewriter(context);
 
@@ -399,10 +408,11 @@ struct NovaGPUGenericVectorizationPass
 //===----------------------------------------------------------------------===//
 
 struct NovaGPUSubsetHoistingPass
-    : public PassWrapper<NovaGPUSubsetHoistingPass, OperationPass<func::FuncOp>> {
+    : public PassWrapper<NovaGPUSubsetHoistingPass, OperationPass<>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUSubsetHoistingPass)
   void runOnOperation() override {
-    auto funcOp = getOperation();
+    auto funcOp = dyn_cast<FunctionOpInterface>(getOperation());
+    if (!funcOp) return;
     // Hoist redundant transfer_read/transfer_write out of loops.
     linalg::hoistRedundantVectorTransfers(funcOp);
   }
@@ -417,10 +427,11 @@ struct NovaGPUSubsetHoistingPass
 //===----------------------------------------------------------------------===//
 
 struct NovaGPUVectorizeMemrefCopyPass
-    : public PassWrapper<NovaGPUVectorizeMemrefCopyPass, OperationPass<func::FuncOp>> {
+    : public PassWrapper<NovaGPUVectorizeMemrefCopyPass, OperationPass<>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUVectorizeMemrefCopyPass)
   void runOnOperation() override {
-    auto funcOp = getOperation();
+    auto funcOp = dyn_cast<FunctionOpInterface>(getOperation());
+    if (!funcOp) return;
     IRRewriter rewriter(&getContext());
     MLIRContext *context = &getContext();
     funcOp.walk([&](memref::CopyOp copyOp) {
@@ -495,7 +506,7 @@ struct NovaGPUVectorizeMemrefCopyPass
 
 struct NovaGPUVectorDistributePass
     : public PassWrapper<NovaGPUVectorDistributePass,
-                         OperationPass<func::FuncOp>> {
+                         OperationPass<>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUVectorDistributePass)
 
   void getDependentDialects(DialectRegistry &registry) const override {
@@ -504,7 +515,8 @@ struct NovaGPUVectorDistributePass
   }
 
   void runOnOperation() override {
-    func::FuncOp funcOp = getOperation();
+    auto funcOp = dyn_cast<FunctionOpInterface>(getOperation());
+    if (!funcOp) return;
     MLIRContext *ctx = &getContext();
 
     // -----------------------------------------------------------------------
@@ -787,28 +799,14 @@ struct NovaGPUVectorDistributePass
     // lane-0 check.  The warp allocation function uses ub.poison as a
     // stand-in (no actual shared memory needed after distribution).
     // -----------------------------------------------------------------------
-    {
-      RewritePatternSet patterns(ctx);
-      vector::WarpExecuteOnLane0LoweringOptions lowerOpts;
-
-      // Warp allocation: not needed after full distribution; return poison.
-      lowerOpts.warpAllocationFn =
-          [](Location loc, OpBuilder &b,
-             gpu::WarpExecuteOnLane0Op, Type type) -> Value {
-        return b.create<ub::PoisonOp>(loc, type);
-      };
-
-      // Synchronization: emit gpu.barrier to ensure all lanes are done
-      // before the lane-0 write is visible to others.
-      lowerOpts.warpSyncronizationFn =
-          [](Location loc, OpBuilder &b,
-             gpu::WarpExecuteOnLane0Op) {
-        b.create<gpu::BarrierOp>(loc);
-      };
-
-      vector::populateWarpExecuteOnLane0OpToScfForPattern(patterns, lowerOpts);
-      (void)applyPatternsAndFoldGreedily(funcOp, std::move(patterns));
-    }
+    // -----------------------------------------------------------------------
+    // Step 3: NO OP.  Wait for hardware-native legalization.
+    //
+    // PREVIOUSLY: We lowered vector.warp_execute_on_lane_0 to scf.for loops
+    // here.  That "shattered" the distribution metadata too early.
+    // We now align with the IREE strategy by preserving the warp_execute ops
+    // until ConvertVectorToGPU (Step 12.1 in Passes.cpp) handles them.
+    // -----------------------------------------------------------------------
   }
 
   StringRef getArgument() const override {
@@ -835,13 +833,16 @@ struct NovaGPUVectorDistributePass
 
 struct NovaGPUUnrollToIntrinsicsPass
     : public PassWrapper<NovaGPUUnrollToIntrinsicsPass,
-                         OperationPass<func::FuncOp>> {
+                         OperationPass<>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUUnrollToIntrinsicsPass)
 
   void runOnOperation() override {
-    func::FuncOp funcOp = getOperation();
+    auto funcOp = dyn_cast<FunctionOpInterface>(getOperation());
+    if (!funcOp) return;
     MLIRContext *ctx = &getContext();
     RewritePatternSet patterns(ctx);
+
+    llvm::errs() << "Checking Func: " << funcOp.getName() << "\n";
 
     // Collect per-op MMA shapes so the filter can look them up.
     // Walk upward from each vector.contract to find the nearest linalg op
@@ -877,9 +878,18 @@ struct NovaGPUUnrollToIntrinsicsPass
     if (!anyMMAKind)
       return;
 
-    // Use a single native shape derived from the first MMA contraction found
+    // Use a single native shape derived from the first NON-EMPTY MMA contraction found
     // (all contractions in one MMA kernel share the same intrinsic shape).
-    SmallVector<int64_t, 3> nativeShape = opShapeMap.begin()->second;
+    SmallVector<int64_t, 3> nativeShape;
+    for (auto &kv : opShapeMap) {
+      if (!kv.second.empty()) {
+        nativeShape = kv.second;
+        break;
+      }
+    }
+
+    if (nativeShape.empty())
+      return;
 
     // Save the MMA lowering config BEFORE unrolling erases the original ops.
     // populateVectorUnrollPatterns replaces original contracts with smaller
@@ -897,13 +907,8 @@ struct NovaGPUUnrollToIntrinsicsPass
 
     vector::UnrollVectorOptions options;
     options.setNativeShape(nativeShape);
-    // Only unroll ops that actually have an MMA kind — skip SIMT contracts.
-    options.setFilterConstraint([&opShapeMap](Operation *op) -> LogicalResult {
-      auto it = opShapeMap.find(op);
-      if (it == opShapeMap.end() || it->second.empty())
-        return failure(); // not in map or SIMT — skip
-      return success(isa<vector::ContractionOp>(op));
-    });
+    // Unroll all vector.contract ops in this function to the shared native shape.
+    // This handles unrolling even for newly created ops during the process.
     vector::populateVectorUnrollPatterns(patterns, options);
 
     if (failed(applyPatternsAndFoldGreedily(funcOp, std::move(patterns))))
@@ -992,11 +997,12 @@ void registerNovaGPUUnrollToIntrinsicsPass() {
 
 struct NovaGPULowerPackOpsPass
     : public PassWrapper<NovaGPULowerPackOpsPass,
-                         OperationPass<func::FuncOp>> {
+                         OperationPass<>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPULowerPackOpsPass)
 
   void runOnOperation() override {
-    func::FuncOp funcOp = getOperation();
+    auto funcOp = dyn_cast<FunctionOpInterface>(getOperation());
+    if (!funcOp) return;
     IRRewriter rewriter(funcOp.getContext());
 
     // Collect linalg.pack ops first (walk to avoid iterator invalidation).

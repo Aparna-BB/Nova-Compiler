@@ -219,20 +219,35 @@ static LogicalResult trySetMMAConfig(linalg::LinalgOp matmul,
   if (!info)
     return failure();
 
-  // 2x2 subgroups per workgroup, 4 MMA tiles per subgroup.
-  constexpr int64_t kNumSubgroupsM  = 2;
-  constexpr int64_t kNumSubgroupsN  = 2;
-  constexpr int64_t kSubgroupTilesM = 4;
-  constexpr int64_t kSubgroupTilesN = 4;
-  constexpr int64_t kKTilesPerStep  = 2;
+  // Derive subgroup counts and tiles per subgroup from problem dimensions.
+  // Prefers 4x4 tiles of MMA intrinsics distributed across 2x2 warps when
+  // dimensions allow (wgM=128, wgN=128). Shrinks tiles first, then warps,
+  // to maintain high occupancy on smaller problems.
+  int64_t numSubgroupsM  = 2;
+  int64_t numSubgroupsN  = 2;
+  int64_t subgroupTilesM = 4;
+  int64_t subgroupTilesN = 4;
+  int64_t kTilesPerStep  = 2;
 
-  int64_t wgM = info->mSize * kNumSubgroupsM * kSubgroupTilesM;
-  int64_t wgN = info->nSize * kNumSubgroupsN * kSubgroupTilesN;
-  int64_t kStep = info->kSize * kKTilesPerStep;
+  // Shrink tiles per subgroup if problem M/N is small.
+  while (info->mSize * numSubgroupsM * subgroupTilesM > dims.M && subgroupTilesM > 1)
+    subgroupTilesM /= 2;
+  while (info->nSize * numSubgroupsN * subgroupTilesN > dims.N && subgroupTilesN > 1)
+    subgroupTilesN /= 2;
 
-  wgM   = std::min(wgM, dims.M);
-  wgN   = std::min(wgN, dims.N);
-  kStep = std::min(kStep, dims.K);
+  // Shrink subgroup (warp) counts if problem is still too small.
+  while (info->mSize * numSubgroupsM * subgroupTilesM > dims.M && numSubgroupsM > 1)
+    numSubgroupsM /= 2;
+  while (info->nSize * numSubgroupsN * subgroupTilesN > dims.N && numSubgroupsN > 1)
+    numSubgroupsN /= 2;
+
+  // K-tile size: adjust kTilesPerStep to match dims.K if smaller than target.
+  while (info->kSize * kTilesPerStep > dims.K && kTilesPerStep > 1)
+    kTilesPerStep /= 2;
+
+  int64_t wgM = info->mSize * numSubgroupsM * subgroupTilesM;
+  int64_t wgN = info->nSize * numSubgroupsN * subgroupTilesN;
+  int64_t kStep = info->kSize * kTilesPerStep;
 
   // Ensure wgM/wgN are multiples of the MMA tile size.  std::min above can
   // produce a non-aligned value (e.g. dims.M=129 → wgM=129 which is not a

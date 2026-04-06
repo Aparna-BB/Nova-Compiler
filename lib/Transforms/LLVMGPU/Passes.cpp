@@ -131,6 +131,8 @@ namespace mlir::nova
   void addNovaGPUVectorizationPasses(OpPassManager &pm) {
     pm.addNestedPass<func::FuncOp>(createLinalgGeneralizeNamedOpsPass());
     pm.addNestedPass<func::FuncOp>(createNovaGPUGenericVectorizationPass());
+    pm.addNestedPass<func::FuncOp>(createNovaGPUOptimizeVectorTransferPass());
+    pm.addNestedPass<func::FuncOp>(createNovaGPUDropVectorUnitDimsPass());
     pm.addNestedPass<func::FuncOp>(createNovaGPUSubsetHoistingPass());
     pm.addPass(createCanonicalizerPass());
     pm.addPass(createCSEPass());
@@ -153,25 +155,19 @@ namespace mlir::nova
     pm.addPass(std::make_unique<PreVectDumpPass>());
 
     // 1. Vectorize named contraction ops (linalg.matmul) directly to
-    //    vector.contract via tryVectorizeAsContraction.  PackToIntrinsics is
-    //    intentionally skipped: packing converts the rank-2 matmul to rank-6,
-    //    which tryVectorizeAsContraction cannot handle (rank-2 guard), causing
-    //    linalg::vectorize to emit arith.mulf + vector.multi_reduction instead
-    //    of vector.contract.  Without vector.contract, PrepareVectorToGPU
-    //    (post-outlining) cannot reach the TF32 WMMA path.  Skipping packing
-    //    keeps the rank-2 named op alive so tryVectorizeAsContraction emits the
-    //    correct vector.contract, which UnrollToIntrinsics then unrolls to the
-    //    native MMA shape ({16,16,8} for WMMA_TF32_16x16x8).
+    //    vector.contract via tryVectorizeAsContraction.
     pm.addNestedPass<func::FuncOp>(createNovaGPUGenericVectorizationPass());
 
-    // 3. Unroll vector.contract to the native MMA shape from lowering_config
-    //    (e.g. {16,16,16} for WMMA_F32, {16,8,16} for MMA_SYNC_F16).
-    //    Must run BEFORE VectorDistribute so each lane sees one MMA fragment.
+    // 2. Cast types to fit MMA hardware (including TF32) and optimize transfers.
+    pm.addNestedPass<func::FuncOp>(createNovaGPUCastTypeToFitMMAPass());
+    pm.addNestedPass<func::FuncOp>(createNovaGPUOptimizeVectorTransferPass());
+    pm.addNestedPass<func::FuncOp>(createNovaGPUHoistVectorExtractInsertSlicePass());
+    pm.addNestedPass<func::FuncOp>(createNovaGPUDropVectorUnitDimsPass());
+
+    // 3. Unroll vector.contract to the native MMA shape from lowering_config.
     pm.addNestedPass<func::FuncOp>(createNovaGPUUnrollToIntrinsicsPass());
 
     // 4. Distribute warp-level vectors across threads (SIMD-to-SIMT).
-    //    Lowers vector.contract → outer-product chains, then flattens to 1-D
-    //    vectors suitable for thread-level LLVM/NVVM lowering.
     pm.addNestedPass<func::FuncOp>(createNovaGPUVectorDistributePass());
 
     pm.addPass(createCanonicalizerPass());
@@ -1102,7 +1098,7 @@ namespace mlir::nova
     //         gpu.launch_func args don't carry symbolic address spaces that
     //         the LLVM lowering cannot convert.
     pm.addPass(createNovaGPULowerMemorySpacePass());
-
+    pm.addPass(createNovaGPUDropMemoryDeallocsPass());
 
     // 13.4b — Lower gpu.* host ops (gpu.alloc, gpu.launch_func, gpu.dealloc,
     //          gpu.memcpy) to LLVM runtime calls.

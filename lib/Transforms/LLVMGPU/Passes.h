@@ -175,6 +175,7 @@ void registerNovaGPUSinkVectorConstantsPass();
 // private → generic address space 0 (avoids LLVM LSR ScalarEvolution issues
 // with non-default address spaces on NVPTX).
 // Must run inside gpu.module BEFORE finalizeMemRefToLLVMConversionPass.
+std::unique_ptr<Pass> createNovaGPUDropMemoryDeallocsPass();
 std::unique_ptr<Pass> createNovaGPULowerMemorySpacePass();
 void registerNovaGPULowerMemorySpacePass();
 
@@ -239,6 +240,24 @@ void registerNovaGPUUnrollToIntrinsicsPass();
 /// Must run AFTER all vectorization passes, BEFORE addNovaGPUBufferizePasses.
 std::unique_ptr<Pass> createNovaGPULowerPackOpsPass();
 void registerNovaGPULowerPackOpsPass();
+
+/// Port of IREE's OptimizeVectorTransferPass: aggressive transfer hoisting, sinking
+/// and folding patterns.
+std::unique_ptr<Pass> createNovaGPUOptimizeVectorTransferPass();
+void registerNovaGPUOptimizeVectorTransferPass();
+
+/// Drops unit dimensions from vector types using vector.cast.
+std::unique_ptr<Pass> createNovaGPUDropVectorUnitDimsPass();
+void registerNovaGPUDropVectorUnitDimsPass();
+
+/// Hoists vector.extract_slice / vector.insert_slice out of loops to enable
+/// wider vectorization.
+std::unique_ptr<Pass> createNovaGPUHoistVectorExtractInsertSlicePass();
+void registerNovaGPUHoistVectorExtractInsertSlicePass();
+
+/// Ensures operand types match MMA hardware (including TF32 for Ampere+).
+std::unique_ptr<Pass> createNovaGPUCastTypeToFitMMAPass();
+void registerNovaGPUCastTypeToFitMMAPass();
 
 } // namespace nova
 } // namespace mlir

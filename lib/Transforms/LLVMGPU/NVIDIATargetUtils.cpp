@@ -15,6 +15,7 @@
 //   0 = f16  (float16)
 //   1 = bf16 (bfloat16)
 //   2 = f32  (float32)
+//   3 = tf32 (tensor float 32)
 //
 //===----------------------------------------------------------------------===//
 
@@ -28,6 +29,7 @@ namespace mlir::nova {
 static constexpr int32_t kF16  = 0;
 static constexpr int32_t kBF16 = 1;
 static constexpr int32_t kF32  = 2;
+static constexpr int32_t kTF32 = 3;
 
 //===----------------------------------------------------------------------===//
 // Known NVIDIA MMA intrinsics
@@ -124,7 +126,7 @@ NVIDIATargetInfo getNVIDIATargetInfo(llvm::StringRef smArch) {
     info.archName = "sm_90";
     info.smCount  = 132; // H100 SXM has 132 SMs
     info.maxWorkgroupMemBytes = 228 * 1024;
-    info.mmaIntrinsics = {kWmmaTf32_16x16x8, kMmaSyncTf32_16x8x8,
+    info.mmaIntrinsics = {kMmaSyncTf32_16x8x8, kWmmaTf32_16x16x8,
                           kMmaSyncF16_16x8x16, kMmaSyncBf16_16x8x16,
                           kWmmaF32_16x16x16, kWmmaF16_16x16x16};
   } else if (sm >= 89) {
@@ -132,7 +134,7 @@ NVIDIATargetInfo getNVIDIATargetInfo(llvm::StringRef smArch) {
     info.archName = "sm_89";
     info.smCount  = 128; // RTX 4090 has 128 SMs
     info.maxWorkgroupMemBytes = 100 * 1024;
-    info.mmaIntrinsics = {kWmmaTf32_16x16x8, kMmaSyncTf32_16x8x8,
+    info.mmaIntrinsics = {kMmaSyncTf32_16x8x8, kWmmaTf32_16x16x8,
                           kMmaSyncF16_16x8x16, kMmaSyncBf16_16x8x16,
                           kWmmaF32_16x16x16, kWmmaF16_16x16x16};
   } else if (sm >= 86) {
@@ -140,7 +142,7 @@ NVIDIATargetInfo getNVIDIATargetInfo(llvm::StringRef smArch) {
     info.archName = "sm_86";
     info.smCount  = 28; // Targeting RTX 3060 as the reference device
     info.maxWorkgroupMemBytes = 100 * 1024;
-    info.mmaIntrinsics = {kWmmaTf32_16x16x8, kMmaSyncTf32_16x8x8,
+    info.mmaIntrinsics = {kMmaSyncTf32_16x8x8, kWmmaTf32_16x16x8,
                           kMmaSyncF16_16x8x16, kMmaSyncBf16_16x8x16,
                           kWmmaF32_16x16x16, kWmmaF16_16x16x16};
   } else if (sm >= 80) {
@@ -148,7 +150,7 @@ NVIDIATargetInfo getNVIDIATargetInfo(llvm::StringRef smArch) {
     info.archName = "sm_80";
     info.smCount  = 108;
     info.maxWorkgroupMemBytes = 164 * 1024;
-    info.mmaIntrinsics = {kWmmaTf32_16x16x8, kMmaSyncTf32_16x8x8,
+    info.mmaIntrinsics = {kMmaSyncTf32_16x8x8, kWmmaTf32_16x16x8,
                           kMmaSyncF16_16x8x16, kMmaSyncBf16_16x8x16,
                           kWmmaF32_16x16x16, kWmmaF16_16x16x16};
   } else if (sm >= 75) {
@@ -201,6 +203,19 @@ NVMMAIntrinsicValues selectMMAIntrinsic(const NVIDIATargetInfo &target,
       return info.intrinsic;
     }
   }
+
+  // ALGORITHM STEP: TF32 fallback for F32. 
+  // If F32/F32 is requested but not found, check for TF32 (which is 
+  // hardware-compatible with F32 inputs after truncation).
+  if (lhsKind == kF32 && rhsKind == kF32) {
+    for (const NVMMAIntrinsicInfo &info : target.mmaIntrinsics) {
+      if ((info.lhsKind == kTF32 || info.lhsKind == kF32) && 
+          (info.rhsKind == kTF32 || info.rhsKind == kF32)) {
+        return info.intrinsic;
+      }
+    }
+  }
+
   return NVMMAIntrinsicValues::NONE;
 }
 

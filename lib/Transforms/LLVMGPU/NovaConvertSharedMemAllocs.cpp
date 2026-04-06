@@ -199,6 +199,29 @@ struct NovaConvertSharedMemAllocsPass
            "workgroup memref.dealloc ops for GPU shared memory lowering";
   }
 };
+struct NovaGPUDropMemoryDeallocsPass
+    : public PassWrapper<NovaGPUDropMemoryDeallocsPass,
+                         OperationPass<>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(NovaGPUDropMemoryDeallocsPass)
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<memref::MemRefDialect>();
+  }
+
+  void runOnOperation() override {
+    RewritePatternSet patterns(&getContext());
+    patterns.add<DropGPUMemoryDeallocOp>(&getContext());
+    if (failed(applyPatternsGreedily(getOperation(), std::move(patterns))))
+      return signalPassFailure();
+  }
+
+  StringRef getArgument() const override {
+    return "nova-gpu-drop-deallocs";
+  }
+  StringRef getDescription() const override {
+    return "Drops all memref.dealloc ops to avoid illegal free() calls in GPU kernels or host-side stubs";
+  }
+};
 
 //===----------------------------------------------------------------------===//
 // NovaGPULowerMemorySpacePass
@@ -300,6 +323,10 @@ struct NovaGPULowerMemorySpacePass
 
 std::unique_ptr<Pass> createNovaConvertSharedMemAllocsPass() {
   return std::make_unique<NovaConvertSharedMemAllocsPass>();
+}
+
+std::unique_ptr<Pass> createNovaGPUDropMemoryDeallocsPass() {
+  return std::make_unique<NovaGPUDropMemoryDeallocsPass>();
 }
 
 std::unique_ptr<Pass> createNovaGPULowerMemorySpacePass() {
